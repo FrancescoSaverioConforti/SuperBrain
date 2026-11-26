@@ -1239,6 +1239,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mcp-sandbox"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "thiserror 1.0.69",
+ "uuid",
+ "windows",
+]
+
+[[package]]
 name = "mcp-server"
 version = "0.1.0"
 dependencies = [

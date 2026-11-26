@@ -1,0 +1,39 @@
+[package]
+name = "mcp-sandbox"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+# Private project, not intended for crates.io.
+publish = false
+description = "SuperBrain M8.2: concrete Windows OS enforcement (AppContainer + creation-time Job Object) for external MCP server child processes. Never depends on brain-api, storage, mcp-server, or mcp-client -- a pure OS-enforcement crate, composed by mcp-client-cli alongside mcp-client's own protocol/policy layer."
+
+[dependencies]
+thiserror = "1"
+
+[target.'cfg(windows)'.dependencies]
+# M8.2: raw AppContainer + creation-time Job Object containment, proven
+# in the M8.1c/M8.1d feasibility spikes. Win32_Security_Isolation:
+# CreateAppContainerProfile/DeriveAppContainerSidFromAppContainerName/
+# DeleteAppContainerProfile (userenv.dll) -- confirmed present as real
+# managed `windows_core::Result`-returning bindings in windows 0.62.2
+# (crates.io source inspected directly), not a manual GetProcAddress
+# call as the M8.1c/d spike scripts used. Win32_Security_Authorization:
+# ConvertSidToStringSidW (SID display/diagnostics only). Win32_System_
+# JobObjects: the same job primitive crates/mcp-client/src/windows_job.rs
+# already uses, ported here per M8.2's migration-phase-1 instruction
+# (temporarily duplicated, not yet removed from mcp-client).
+# Win32_System_Threading: CreateProcessW/STARTUPINFOEXW/
+# InitializeProcThreadAttributeList/UpdateProcThreadAttribute/
+# PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES/PROC_THREAD_ATTRIBUTE_JOB_LIST/
+# PROC_THREAD_ATTRIBUTE_HANDLE_LIST. Win32_System_Pipes: CreatePipe, for
+# the same stdio-wiring reason mcp-client's own windows_job.rs bypasses
+# tokio::process::Command. Win32_Storage_FileSystem: GetFileInformationByHandle/
+# GetFinalPathNameByHandleW/FILE_FLAG_OPEN_REPARSE_POINT/FILE_FLAG_BACKUP_SEMANTICS,
+# for the locally-reimplemented (never shared from storage::handle_safety,
+# per M8.1c's own explicit instruction) hard-link/reparse defense on
+# executable/script/working-directory identity.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
+
+[dev-dependencies]
+uuid = { version = "1", features = ["v4"] }
+serde_json = "1"
