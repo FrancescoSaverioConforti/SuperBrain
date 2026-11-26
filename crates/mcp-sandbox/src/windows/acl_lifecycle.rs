@@ -29,23 +29,39 @@ use crate::windows::appcontainer::AppContainerSid;
 use crate::windows::identity_registry::{self, IdentityEvidence};
 use crate::windows::journal::{self, AclJournalEvent, ExcludedDescendant, ExclusionReason, ScopeIdentitySnapshot};
 use crate::windows::lifecycle_lock;
-use crate::windows::lifecycle_transitions::{self, LifecycleState};
+use crate::windows::lifecycle_transitions::{self, LifecycleState, ScopeKey, ScopeLifecycleState};
 use crate::windows::trusted_head::{self, TrustedHead};
 use crate::windows::trusted_paths;
 use crate::{FilesystemAccessMode, FilesystemScope, SandboxError};
+use std::collections::BTreeMap;
 
 fn lifecycle_failed(reason: String) -> SandboxError {
     SandboxError::Io(format!("ACL lifecycle error: {reason}"))
 }
 
-/// The fully-verified, five-layer-checked current state of one
-/// registration+scope journal, as produced by [`verify_all_layers`].
+/// The fully-verified, five-layer-checked current state of a WHOLE
+/// registration journal, as produced by [`verify_layers_1_through_4`]
+/// (M8.3.1: every filesystem object's own independent sub-lifecycle,
+/// never one flat registration-wide state — see
+/// `lifecycle_transitions`'s own module doc comment for the full
+/// correction rationale).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VerifiedState {
-    pub(crate) lifecycle_state: LifecycleState,
+    pub(crate) scope_states: BTreeMap<ScopeKey, ScopeLifecycleState>,
     pub(crate) tail_sequence: Option<u64>,
     pub(crate) tail_record_hash: Option<String>,
-    pub(crate) last_scope: Option<ScopeIdentitySnapshot>,
+}
+
+impl VerifiedState {
+    /// The specific object's own resolved lifecycle state, or
+    /// `Genesis`/no-snapshot if this object has no event anywhere in
+    /// the journal yet — never confused with "the registration's last
+    /// scope," which M8.3.1 retires as a concept (a registration has no
+    /// single "last scope" once more than one object can be
+    /// independently active).
+    pub(crate) fn scope_state(&self, key: &ScopeKey) -> ScopeLifecycleState {
+        self.scope_states.get(key).cloned().unwrap_or(ScopeLifecycleState { state: LifecycleState::Genesis, active_snapshot: None })
+    }
 }
 
 /// Why five-layer verification could not establish a trustworthy
@@ -65,6 +81,11 @@ pub(crate) enum LayerFailure {
     /// reinterpreted as "no grant exists."
     SealedTailMismatch { head_tail: Option<(u64, String)>, journal_tail: Option<(u64, String)> },
     HeadUnreadable,
+    /// M8.3.1: this is a GLOBAL, registration-wide failure — one
+    /// object's impossible sub-sequence invalidates Layer 4 for the
+    /// ENTIRE journal, never just that one object (see
+    /// `lifecycle_transitions::validate_sequence_multiscope`'s own doc
+    /// comment for why there is no partial trusted map on failure).
     SemanticViolation { index: usize, violation: lifecycle_transitions::LifecycleSemanticViolation },
 }
 
@@ -109,8 +130,11 @@ pub(crate) fn verify_layers_1_through_4(journal_path: &Path, head_path: &Path) -
     // safe-forward-recovery case, which requires the suffix (and
     // therefore the whole chain, since validation is prefix-dependent)
     // to also be semantically valid before the head may ever advance.
-    let full_lifecycle_state = match lifecycle_transitions::validate_sequence(&events) {
-        Ok(state) => state,
+    // M8.3.1: resolves every filesystem object's own independent
+    // sub-lifecycle; GLOBALLY fails (no partial map) if ANY object's
+    // own sub-sequence is semantically impossible.
+    let scope_states = match lifecycle_transitions::validate_sequence_multiscope(&events) {
+        Ok(states) => states,
         Err((index, violation)) => return Err(LayerFailure::SemanticViolation { index, violation }),
     };
 
@@ -155,20 +179,27 @@ pub(crate) fn verify_layers_1_through_4(journal_path: &Path, head_path: &Path) -
         }
     }
 
-    let last_scope = verified_records.last().map(|r| r.event.scope().clone());
-    Ok(VerifiedState { lifecycle_state: full_lifecycle_state, tail_sequence: chain_tail.as_ref().map(|(s, _)| *s), tail_record_hash: chain_tail.map(|(_, h)| h), last_scope })
+    Ok(VerifiedState { scope_states, tail_sequence: chain_tail.as_ref().map(|(s, _)| *s), tail_record_hash: chain_tail.map(|(_, h)| h) })
 }
 
 /// Layer 5: does the real, freshly re-read Windows DACL on `handle`
-/// show exactly the grant `verified` claims (if `Applied`), or exactly
+/// show exactly the grant `expected` claims (if `Applied`), or exactly
 /// its absence (if `Removed`)? This is checked separately from Layers
 /// 1-4 because it requires a live, currently-open handle to the scope
 /// object — never re-derived from a path string between the identity
 /// snapshot capture and this check (TOCTOU model, M8.3 design §D).
-fn verify_layer5_reality(handle: HANDLE, sid_bytes: &[u8], expected: &VerifiedState) -> Result<bool, SandboxError> {
-    match expected.lifecycle_state {
+/// M8.3.1: operates on ONE object's own resolved [`ScopeLifecycleState`]
+/// (never a whole-registration flat state) — the mask used is always
+/// the object's own `active_snapshot.access_mode`, never a
+/// caller-supplied expectation, so this function alone cannot be
+/// tricked into checking the wrong mask; callers that need to enforce
+/// "is this Applied under the mode I expect" compare
+/// `active_snapshot.access_mode` themselves before calling this (see
+/// `scope_is_spawn_eligible_with_root`).
+fn verify_layer5_reality(handle: HANDLE, sid_bytes: &[u8], expected: &ScopeLifecycleState) -> Result<bool, SandboxError> {
+    match expected.state {
         LifecycleState::Applied => {
-            let scope = expected.last_scope.as_ref().ok_or_else(|| lifecycle_failed("Applied state with no recorded scope".to_string()))?;
+            let scope = expected.active_snapshot.as_ref().ok_or_else(|| lifecycle_failed("Applied state with no recorded scope".to_string()))?;
             let mask = acl_rights::mask_for(scope.access_mode);
             const INHERITABLE: u32 = 0x1 | 0x2; // OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
             acl_mutate::dacl_has_exact_grant_ace(handle, sid_bytes, mask, INHERITABLE)
@@ -204,6 +235,59 @@ fn snapshot_matches_opened(snapshot: &ScopeIdentitySnapshot, opened: &OpenedEntr
         windows::Win32::Storage::FileSystem::GetFileInformationByHandle(raw_handle, &mut info).map_err(|e| lifecycle_failed(format!("GetFileInformationByHandle failed: {e}")))?;
     }
     Ok(snapshot.volume_serial_number == info.dwVolumeSerialNumber && snapshot.file_index_high == info.nFileIndexHigh && snapshot.file_index_low == info.nFileIndexLow)
+}
+
+/// M8.3.1's write-side semantic gate (design report §C/§D/§E): validates
+/// `event` against the SPECIFIC object's own current state in
+/// `scope_states` BEFORE any durable write — never after. On success,
+/// durably appends the record, advances the trusted head, and ONLY
+/// THEN mutates `scope_states` in place to reflect the newly-reached
+/// state — never before durability, so an interrupted/failed append
+/// never desyncs the in-memory map from what is actually on disk. On
+/// semantic rejection, `scope_states`, the journal file, and the head
+/// file are ALL left byte-for-byte unchanged (nothing is written before
+/// validation succeeds).
+///
+/// Every production ACL-lifecycle event writer (`apply_grant_with_root`,
+/// `remove_grant_with_root`) MUST route through this single function —
+/// no call site is permitted to call `journal::append_record` +
+/// `trusted_head::write_head_durably` directly and separately remember
+/// to validate/update state itself (M8.3.1 §5's "one semantic append
+/// primitive" instruction, closing the writer/reader drift the original
+/// bug was caused by).
+fn append_semantically_validated_event(
+    journal_path: &Path,
+    head_path: &Path,
+    scope_states: &mut BTreeMap<ScopeKey, ScopeLifecycleState>,
+    previous_tail: Option<(u64, &str)>,
+    id_hash: &str,
+    event: AclJournalEvent,
+) -> Result<AclJournalRecordTail, SandboxError> {
+    let key = ScopeKey::from_snapshot(event.scope());
+    let current = scope_states.get(&key).cloned().unwrap_or(ScopeLifecycleState { state: LifecycleState::Genesis, active_snapshot: None });
+    let next = lifecycle_transitions::validate_transition(&current, &event)
+        .map_err(|violation| lifecycle_failed(format!("semantic validation rejected proposed event before any durable write: {violation:?}")))?;
+
+    let record = journal::append_record(journal_path, previous_tail, event)?;
+    let head = TrustedHead::new(id_hash.to_string(), record.sequence, record.record_hash.clone());
+    trusted_head::write_head_durably(head_path, &head)?;
+
+    // Only now, after both the journal append and the head advance have
+    // durably succeeded, does the in-memory map change.
+    scope_states.insert(key, next);
+
+    Ok(AclJournalRecordTail { sequence: record.sequence, record_hash: record.record_hash })
+}
+
+/// The minimal (sequence, record_hash) pair the next
+/// `append_semantically_validated_event` call needs as its own
+/// `previous_tail` — avoids exposing the full `journal::AclJournalRecord`
+/// type (and therefore a borrow of the just-moved `event`) past this
+/// function's own boundary.
+#[derive(Debug)]
+struct AclJournalRecordTail {
+    sequence: u64,
+    record_hash: String,
 }
 
 /// Walks `root`'s existing children (non-recursive single level;
@@ -314,6 +398,14 @@ pub(crate) fn apply_grant_with_root(root: &Path, registration_identity: &str, ap
     let head_path = trusted_paths::head_path(root, registration_identity, generation);
 
     let verified = verify_layers_1_through_4(&journal_path, &head_path).map_err(|e| lifecycle_failed(format!("pre-apply integrity check failed: {e:?}")))?;
+    // M8.3.1: a LOCAL, MUTABLE copy of the registration's per-object
+    // state map -- this call's own `append_semantically_validated_event`
+    // calls update it after each durable write, so the SECOND event
+    // this function appends (e.g. GrantApplied, following the
+    // GrantIntentRecorded this SAME call just wrote) is validated
+    // against the just-updated state, never the stale pre-call
+    // snapshot (design report §D's own regression guard).
+    let mut scope_states = verified.scope_states.clone();
 
     // Open the scope root ONCE; every subsequent verification/mutation
     // in this function uses THIS handle (TOCTOU model, M8.3 design §D).
@@ -326,22 +418,46 @@ pub(crate) fn apply_grant_with_root(root: &Path, registration_identity: &str, ap
     }
     let root_handle = acl_mutate::raw_handle_of(&opened_root);
     let snapshot = capture_scope_snapshot(&opened_root, &scope.path, scope.access_mode)?;
+    let key = ScopeKey::from_snapshot(&snapshot);
 
     // If a prior RealizationIncomplete left partial authority, clean it
     // up before any new intent (M8.3a §16): best-effort removal of our
     // own SID's ACE from root+descendants, verified absent, before
     // proceeding.
     let sid_bytes = sid_bytes_of(app_container_sid)?;
-    if verified.lifecycle_state == LifecycleState::RealizationIncomplete {
+    let current_state = scope_states.get(&key).map(|s| s.state).unwrap_or(LifecycleState::Genesis);
+    if current_state == LifecycleState::RealizationIncomplete {
         normalize_partial_state(&opened_root, &scope.path, &sid_bytes)?;
     }
 
     let mut previous_tail = verified.tail_sequence.zip(verified.tail_record_hash.clone());
-    let intent_event = AclJournalEvent::GrantIntentRecorded { registration_identity_hash: id_hash.clone(), scope: snapshot.clone() };
-    let record = journal::append_record(&journal_path, previous_tail.as_ref().map(|(s, h)| (*s, h.as_str())), intent_event)?;
-    let head = TrustedHead::new(id_hash.clone(), record.sequence, record.record_hash.clone());
-    trusted_head::write_head_durably(&head_path, &head)?;
-    previous_tail = Some((record.sequence, record.record_hash.clone()));
+    // Resume gap (found by the crash/recovery test suite, pre-existing
+    // since M8.3's own original design -- not introduced by M8.3.1):
+    // if a prior crash already left this object durably at
+    // IntentRecorded (Intent was written, but the process died before
+    // the ACL mutation / completion event), do NOT attempt to write a
+    // SECOND GrantIntentRecorded -- (IntentRecorded, GrantIntentRecorded)
+    // has no legal transition arm, so that would always be rejected by
+    // the semantic gate before any write, permanently stranding the
+    // object. Instead, resume from the existing Intent: skip straight
+    // to the ACL mutation this function was always going to perform
+    // next, using the ALREADY-DURABLE intent record's own tail as the
+    // basis for whatever event comes next.
+    if current_state == LifecycleState::IntentRecorded {
+        // Resuming: the caller's own freshly-captured snapshot must
+        // match the ALREADY-DURABLE intent's snapshot exactly (same
+        // access mode, same canonical path) -- never silently swap in
+        // a different intended authority mid-resume.
+        let recorded_snapshot = scope_states.get(&key).and_then(|s| s.active_snapshot.as_ref());
+        let consistent = recorded_snapshot.is_some_and(|r| r.access_mode == snapshot.access_mode && r.canonical_path == snapshot.canonical_path);
+        if !consistent {
+            return Err(lifecycle_failed(format!("cannot resume object at IntentRecorded: the requested scope does not match the already-durable intent's own recorded snapshot (recorded={recorded_snapshot:?}, requested access_mode={:?})", snapshot.access_mode)));
+        }
+    } else {
+        let intent_event = AclJournalEvent::GrantIntentRecorded { registration_identity_hash: id_hash.clone(), scope: snapshot.clone() };
+        let tail = append_semantically_validated_event(&journal_path, &head_path, &mut scope_states, previous_tail.as_ref().map(|(s, h)| (*s, h.as_str())), &id_hash, intent_event)?;
+        previous_tail = Some((tail.sequence, tail.record_hash));
+    }
 
     let mask = acl_rights::mask_for(scope.access_mode);
     const INHERITABLE: u32 = 0x1 | 0x2; // OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
@@ -355,9 +471,7 @@ pub(crate) fn apply_grant_with_root(root: &Path, registration_identity: &str, ap
     if !excluded.is_empty() {
         let incomplete_event = AclJournalEvent::FilesystemScopeRealizationIncomplete { registration_identity_hash: id_hash.clone(), scope: snapshot, excluded: excluded.clone() };
         let (prev_seq, prev_hash) = previous_tail.unwrap();
-        let record = journal::append_record(&journal_path, Some((prev_seq, &prev_hash)), incomplete_event)?;
-        let head = TrustedHead::new(id_hash, record.sequence, record.record_hash);
-        trusted_head::write_head_durably(&head_path, &head)?;
+        append_semantically_validated_event(&journal_path, &head_path, &mut scope_states, Some((prev_seq, &prev_hash)), &id_hash, incomplete_event)?;
         return Ok(ApplyOutcome::Incomplete { excluded });
     }
 
@@ -370,17 +484,13 @@ pub(crate) fn apply_grant_with_root(root: &Path, registration_identity: &str, ap
             excluded: vec![ExcludedDescendant { canonical_path: scope.path.to_string_lossy().to_string(), reason: ExclusionReason::AclMutationFailed, raw_win32_code: None }],
         };
         let (prev_seq, prev_hash) = previous_tail.unwrap();
-        let record = journal::append_record(&journal_path, Some((prev_seq, &prev_hash)), incomplete_event)?;
-        let head = TrustedHead::new(id_hash, record.sequence, record.record_hash);
-        trusted_head::write_head_durably(&head_path, &head)?;
+        append_semantically_validated_event(&journal_path, &head_path, &mut scope_states, Some((prev_seq, &prev_hash)), &id_hash, incomplete_event)?;
         return Ok(ApplyOutcome::Incomplete { excluded: vec![] });
     }
 
     let applied_event = AclJournalEvent::GrantApplied { registration_identity_hash: id_hash.clone(), scope: snapshot };
     let (prev_seq, prev_hash) = previous_tail.unwrap();
-    let record = journal::append_record(&journal_path, Some((prev_seq, &prev_hash)), applied_event)?;
-    let head = TrustedHead::new(id_hash, record.sequence, record.record_hash);
-    trusted_head::write_head_durably(&head_path, &head)?;
+    append_semantically_validated_event(&journal_path, &head_path, &mut scope_states, Some((prev_seq, &prev_hash)), &id_hash, applied_event)?;
 
     Ok(ApplyOutcome::Applied)
 }
@@ -437,16 +547,22 @@ fn remove_from_descendants(root: &Path, sid_bytes: &[u8]) -> Result<(), SandboxE
 }
 
 /// Removes a previously-applied grant, under the same lock + verify +
-/// durable-journal discipline (M8.3 design §17).
-pub(crate) fn remove_grant(registration_identity: &str, app_container_sid: &AppContainerSid, scope_path: &Path) -> Result<(), SandboxError> {
+/// durable-journal discipline (M8.3 design §17). M8.3.1 §9: `access_mode`
+/// must match the object's CURRENTLY APPLIED authority exactly — a
+/// request to revoke the same object under the wrong mode is rejected
+/// BEFORE any journal append or ACL mutation (it does not touch a
+/// "different scope," since M8.3.1 keys scopes by object identity
+/// alone; it is a mismatched request against the one real scope this
+/// object has).
+pub(crate) fn remove_grant(registration_identity: &str, app_container_sid: &AppContainerSid, scope_path: &Path, access_mode: FilesystemAccessMode) -> Result<(), SandboxError> {
     let root = trusted_paths::ensure_journal_root()?;
-    remove_grant_with_root(&root, registration_identity, app_container_sid, scope_path)
+    remove_grant_with_root(&root, registration_identity, app_container_sid, scope_path, access_mode)
 }
 
 /// Same as [`remove_grant`], against an explicit `root` — see
 /// [`apply_grant_with_root`]'s own doc comment for why this split
 /// exists.
-pub(crate) fn remove_grant_with_root(root: &Path, registration_identity: &str, app_container_sid: &AppContainerSid, scope_path: &Path) -> Result<(), SandboxError> {
+pub(crate) fn remove_grant_with_root(root: &Path, registration_identity: &str, app_container_sid: &AppContainerSid, scope_path: &Path, access_mode: FilesystemAccessMode) -> Result<(), SandboxError> {
     let id_hash = trusted_paths::identity_hash(registration_identity);
     let _lock = lifecycle_lock::acquire(&id_hash)?;
 
@@ -462,23 +578,54 @@ pub(crate) fn remove_grant_with_root(root: &Path, registration_identity: &str, a
     let journal_path = trusted_paths::journal_path(root, registration_identity, generation);
     let head_path = trusted_paths::head_path(root, registration_identity, generation);
     let verified = verify_layers_1_through_4(&journal_path, &head_path).map_err(|e| lifecycle_failed(format!("pre-removal integrity check failed: {e:?}")))?;
-
-    if verified.lifecycle_state != LifecycleState::Applied {
-        return Err(lifecycle_failed(format!("cannot remove a grant not in Applied state, got {:?}", verified.lifecycle_state)));
-    }
-    let scope = verified.last_scope.clone().ok_or_else(|| lifecycle_failed("Applied state with no recorded scope".to_string()))?;
+    let mut scope_states = verified.scope_states.clone();
 
     let opened_root = acl_mutate::open_entry_no_follow(scope_path)?;
+    // Derive this object's ScopeKey from its own handle-read identity --
+    // access_mode here is a throwaway placeholder (ScopeKey::from_snapshot
+    // only reads the volume/file-index fields, never access_mode).
+    let probe_snapshot = capture_scope_snapshot(&opened_root, scope_path, access_mode)?;
+    let key = ScopeKey::from_snapshot(&probe_snapshot);
+
+    let current = scope_states.get(&key).cloned().unwrap_or(ScopeLifecycleState { state: LifecycleState::Genesis, active_snapshot: None });
+    // Resume gap (found by the crash/recovery test suite, pre-existing
+    // since M8.3's own original design -- not introduced by M8.3.1,
+    // same shape as apply_grant_with_root's own analogous fix): an
+    // object already durably at RemovalIntentRecorded (a prior removal
+    // attempt's intent was written, but the process died before the
+    // ACE was actually removed / before GrantRemoved was appended) must
+    // be RESUMABLE, not permanently refused -- (RemovalIntentRecorded,
+    // RemovalIntentRecorded) has no legal transition arm, so retrying
+    // the intent step would always be rejected.
+    let resuming_removal = current.state == LifecycleState::RemovalIntentRecorded;
+    if current.state != LifecycleState::Applied && !resuming_removal {
+        return Err(lifecycle_failed(format!("cannot remove a grant not in Applied or resumable RemovalIntentRecorded state, got {:?}", current.state)));
+    }
+    let scope = current.active_snapshot.clone().ok_or_else(|| lifecycle_failed("Applied/RemovalIntentRecorded state with no recorded scope".to_string()))?;
+
+    // M8.3.1 §9: the requested access_mode must match the CURRENTLY
+    // active authority exactly -- checked BEFORE any journal append or
+    // ACL mutation, never discovered afterward.
+    if scope.access_mode != access_mode {
+        return Err(lifecycle_failed(format!("cannot remove: requested access_mode {access_mode:?} does not match the currently active authority's own mode {:?} for this object", scope.access_mode)));
+    }
+
     if !snapshot_matches_opened(&scope, &opened_root)? {
         return Err(lifecycle_failed("scope identity at the recorded path no longer matches the journal's own snapshot -- refusing removal".to_string()));
     }
     let root_handle = acl_mutate::raw_handle_of(&opened_root);
 
-    let (prev_seq, prev_hash) = (verified.tail_sequence.unwrap(), verified.tail_record_hash.clone().unwrap());
-    let intent_event = AclJournalEvent::RemovalIntentRecorded { registration_identity_hash: id_hash.clone(), scope: scope.clone() };
-    let record = journal::append_record(&journal_path, Some((prev_seq, &prev_hash)), intent_event)?;
-    let head = TrustedHead::new(id_hash.clone(), record.sequence, record.record_hash.clone());
-    trusted_head::write_head_durably(&head_path, &head)?;
+    let tail = if resuming_removal {
+        // Already durably at RemovalIntentRecorded -- do not re-append
+        // the intent; proceed straight to the ACL removal + GrantRemoved
+        // using the journal's own real current tail.
+        AclJournalRecordTail { sequence: verified.tail_sequence.unwrap(), record_hash: verified.tail_record_hash.clone().unwrap() }
+    } else {
+        let previous_tail = verified.tail_sequence.zip(verified.tail_record_hash.clone());
+        let (prev_seq, prev_hash) = previous_tail.unwrap();
+        let intent_event = AclJournalEvent::RemovalIntentRecorded { registration_identity_hash: id_hash.clone(), scope: scope.clone() };
+        append_semantically_validated_event(&journal_path, &head_path, &mut scope_states, Some((prev_seq, &prev_hash)), &id_hash, intent_event)?
+    };
 
     let sid_bytes = sid_bytes_of(app_container_sid)?;
     acl_mutate::remove_ace_for_sid(root_handle, &sid_bytes)?;
@@ -490,9 +637,7 @@ pub(crate) fn remove_grant_with_root(root: &Path, registration_identity: &str, a
     }
 
     let removed_event = AclJournalEvent::GrantRemoved { registration_identity_hash: id_hash.clone(), scope };
-    let record = journal::append_record(&journal_path, Some((record.sequence, &record.record_hash)), removed_event)?;
-    let head = TrustedHead::new(id_hash, record.sequence, record.record_hash);
-    trusted_head::write_head_durably(&head_path, &head)?;
+    append_semantically_validated_event(&journal_path, &head_path, &mut scope_states, Some((tail.sequence, &tail.record_hash)), &id_hash, removed_event)?;
 
     Ok(())
 }
@@ -552,15 +697,15 @@ fn ensure_identity_active(registry_journal_path: &Path, registry_head_path: &Pat
 /// execution is NOT yet non-bypassable end-to-end — M8.3 provides the
 /// gate, not its enforcement at every call site. Never describe or
 /// rely on this gate as already enforcing anything by itself.
-pub(crate) fn scope_is_spawn_eligible(registration_identity: &str, app_container_sid: &AppContainerSid, scope_path: &Path) -> Result<bool, SandboxError> {
+pub(crate) fn scope_is_spawn_eligible(registration_identity: &str, app_container_sid: &AppContainerSid, scope_path: &Path, access_mode: FilesystemAccessMode) -> Result<bool, SandboxError> {
     let root = trusted_paths::ensure_journal_root()?;
-    scope_is_spawn_eligible_with_root(&root, registration_identity, app_container_sid, scope_path)
+    scope_is_spawn_eligible_with_root(&root, registration_identity, app_container_sid, scope_path, access_mode)
 }
 
 /// Same as [`scope_is_spawn_eligible`], against an explicit `root` —
 /// see [`apply_grant_with_root`]'s own doc comment for why this split
 /// exists.
-pub(crate) fn scope_is_spawn_eligible_with_root(root: &Path, registration_identity: &str, app_container_sid: &AppContainerSid, scope_path: &Path) -> Result<bool, SandboxError> {
+pub(crate) fn scope_is_spawn_eligible_with_root(root: &Path, registration_identity: &str, app_container_sid: &AppContainerSid, scope_path: &Path, access_mode: FilesystemAccessMode) -> Result<bool, SandboxError> {
     let id_hash = trusted_paths::identity_hash(registration_identity);
 
     let registry_journal_path = trusted_paths::identity_registry_journal_path(root);
@@ -577,24 +722,100 @@ pub(crate) fn scope_is_spawn_eligible_with_root(root: &Path, registration_identi
 
     let verified = match verify_layers_1_through_4(&journal_path, &head_path) {
         Ok(v) => v,
-        Err(_) => return Ok(false), // Layers 1-4 failure -- never spawn-eligible
+        Err(_) => return Ok(false), // Layers 1-4 failure -- never spawn-eligible, for EVERY object in this registration
     };
-    if verified.lifecycle_state != LifecycleState::Applied {
-        return Ok(false);
-    }
 
+    one_scope_eligible(&verified, app_container_sid, scope_path, access_mode)
+}
+
+/// The per-object eligibility check shared by [`scope_is_spawn_eligible_with_root`]
+/// and [`scopes_are_spawn_eligible_with_root`] (M8.3.1 §5's "one gate"
+/// discipline — neither duplicates this logic). Assumes global Layers
+/// 1-4 have ALREADY succeeded (the caller owns that check, once, since
+/// it is registration-wide, not per-scope — re-running it per requested
+/// scope would be correct but wasteful).
+fn one_scope_eligible(verified: &VerifiedState, app_container_sid: &AppContainerSid, scope_path: &Path, access_mode: FilesystemAccessMode) -> Result<bool, SandboxError> {
     let opened = match acl_mutate::open_entry_no_follow(scope_path) {
         Ok(o) => o,
         Err(_) => return Ok(false),
     };
-    if !snapshot_matches_opened(verified.last_scope.as_ref().unwrap(), &opened)? {
+    let raw_handle = acl_mutate::raw_handle_of(&opened);
+    let mut info = windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION::default();
+    unsafe {
+        windows::Win32::Storage::FileSystem::GetFileInformationByHandle(raw_handle, &mut info).map_err(|e| lifecycle_failed(format!("GetFileInformationByHandle failed: {e}")))?;
+    }
+    let key = ScopeKey::from_snapshot(&ScopeIdentitySnapshot {
+        canonical_path: String::new(), // not read by ScopeKey::from_snapshot; placeholder only
+        volume_serial_number: info.dwVolumeSerialNumber,
+        file_index_high: info.nFileIndexHigh,
+        file_index_low: info.nFileIndexLow,
+        access_mode,
+    });
+
+    let scope_state = verified.scope_state(&key);
+    if scope_state.state != LifecycleState::Applied {
+        return Ok(false);
+    }
+    let active = match &scope_state.active_snapshot {
+        Some(s) => s,
+        None => return Ok(false),
+    };
+    // M8.3.1 §10: the requested mode must equal the ACTIVE authority's
+    // own mode exactly -- ReadWrite never implicitly satisfies a
+    // ReadOnly request or vice versa.
+    if active.access_mode != access_mode {
+        return Ok(false);
+    }
+    if !snapshot_matches_opened(active, &opened)? {
         return Ok(false); // scope identity drifted since the grant was applied
     }
-    let handle = acl_mutate::raw_handle_of(&opened);
-    let sid_bytes = sid_bytes_of(app_container_sid)?;
 
+    let sid_bytes = sid_bytes_of(app_container_sid)?;
     // Layer 5: fresh, live re-read of the real DACL -- never cached.
-    verify_layer5_reality(handle, &sid_bytes, &verified)
+    verify_layer5_reality(raw_handle, &sid_bytes, &scope_state)
+}
+
+/// M8.3.1 §8/§11: all-of eligibility over several `(path, access_mode)`
+/// pairs under one registration. Runs global Layers 1-4 exactly ONCE,
+/// then checks every requested pair independently via [`one_scope_eligible`].
+/// `Ok(true)` only if every pair is genuinely eligible; any single miss,
+/// or any global Layer 1-4 failure, yields `Ok(false)` for the WHOLE
+/// request — never a partial result (M8.3.1 §6's frozen global-failure
+/// rule applies here too: Layers 1-4 either succeed for the whole
+/// registration or not at all).
+pub(crate) fn scopes_are_spawn_eligible(registration_identity: &str, app_container_sid: &AppContainerSid, requested: &[(&Path, FilesystemAccessMode)]) -> Result<bool, SandboxError> {
+    let root = trusted_paths::ensure_journal_root()?;
+    scopes_are_spawn_eligible_with_root(&root, registration_identity, app_container_sid, requested)
+}
+
+/// Same as [`scopes_are_spawn_eligible`], against an explicit `root` —
+/// see [`apply_grant_with_root`]'s own doc comment for why this split
+/// exists.
+pub(crate) fn scopes_are_spawn_eligible_with_root(root: &Path, registration_identity: &str, app_container_sid: &AppContainerSid, requested: &[(&Path, FilesystemAccessMode)]) -> Result<bool, SandboxError> {
+    let id_hash = trusted_paths::identity_hash(registration_identity);
+
+    let registry_journal_path = trusted_paths::identity_registry_journal_path(root);
+    let registry_head_path = trusted_paths::identity_registry_head_path(root);
+    let evidence = identity_registry::resolve_identity_evidence(&registry_journal_path, &registry_head_path, &id_hash);
+    let profile_exists = profile_actually_exists(app_container_sid);
+    let generation = match identity_registry::cross_check_active_against_profile(evidence, profile_exists) {
+        IdentityEvidence::Active { generation } => generation,
+        _ => return Ok(false),
+    };
+
+    let journal_path = trusted_paths::journal_path(root, registration_identity, generation);
+    let head_path = trusted_paths::head_path(root, registration_identity, generation);
+    let verified = match verify_layers_1_through_4(&journal_path, &head_path) {
+        Ok(v) => v,
+        Err(_) => return Ok(false), // global failure -- the WHOLE requested set is ineligible
+    };
+
+    for (path, mode) in requested {
+        if !one_scope_eligible(&verified, app_container_sid, path, *mode)? {
+            return Ok(false); // no partial truth -- one miss fails the whole set
+        }
+    }
+    Ok(true)
 }
 
 /// Explicitly reactivates a `Retired` registration identity, advancing
@@ -679,9 +900,17 @@ pub(crate) fn delete_profile_if_authority_resolved_with_root(root: &Path, regist
     let head_path = trusted_paths::head_path(root, registration_identity, generation);
     let verified = verify_layers_1_through_4(&journal_path, &head_path).map_err(|e| lifecycle_failed(format!("profile deletion refused: integrity check failed: {e:?}")))?;
 
-    match verified.lifecycle_state {
-        LifecycleState::Genesis | LifecycleState::Removed => {}
-        other => return Err(lifecycle_failed(format!("profile deletion refused: unresolved grant authority in state {other:?}"))),
+    // M8.3.1 §13/§11: retirement requires EVERY known object in this
+    // registration's journal to be safely terminal (Removed, or never
+    // granted at all) -- never based on a partial map (Layers 1-4
+    // already failed closed above if the journal were semantically
+    // corrupt anywhere, so by the time this runs, `scope_states` is
+    // either empty or fully trustworthy).
+    for (key, scope_state) in &verified.scope_states {
+        match scope_state.state {
+            LifecycleState::Removed => {}
+            other => return Err(lifecycle_failed(format!("profile deletion refused: object {key:?} has unresolved grant authority in state {other:?}"))),
+        }
     }
 
     crate::windows::appcontainer::delete_profile(registration_identity)?;
@@ -737,7 +966,7 @@ mod tests {
         let outcome = apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
         assert!(matches!(outcome, ApplyOutcome::Applied), "got {outcome:?}");
 
-        let _ = remove_grant_with_root(&root, &identity, &sid, &dir);
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode);
         let _ = appcontainer::delete_profile(&identity);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
@@ -758,7 +987,7 @@ mod tests {
         let has = acl_mutate::dacl_has_exact_grant_ace(handle, &sid_bytes, acl_rights::READ_WRITE_MASK, 0x1 | 0x2).unwrap();
         assert!(has);
 
-        let _ = remove_grant_with_root(&root, &identity, &sid, &dir);
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode);
         let _ = appcontainer::delete_profile(&identity);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
@@ -772,7 +1001,7 @@ mod tests {
         let sid = appcontainer::ensure_profile(&identity).unwrap();
         let scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadOnly };
         apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
-        remove_grant_with_root(&root, &identity, &sid, &dir).unwrap();
+        remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode).unwrap();
 
         let opened = acl_mutate::open_entry_no_follow(&dir).unwrap();
         let handle = acl_mutate::raw_handle_of(&opened);
@@ -802,7 +1031,7 @@ mod tests {
         let has = acl_mutate::dacl_has_any_ace_for_sid(child_handle, &sid_bytes).unwrap();
         assert!(has, "existing child file must receive the propagated ACE");
 
-        let _ = remove_grant_with_root(&root, &identity, &sid, &dir);
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode);
         let _ = appcontainer::delete_profile(&identity);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
@@ -882,7 +1111,7 @@ mod tests {
         let has = acl_mutate::dacl_has_any_ace_for_sid(handle, &sid_bytes).unwrap();
         assert!(has, "a file created after the grant must inherit the ACE automatically");
 
-        let _ = remove_grant_with_root(&root, &identity, &sid, &dir);
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode);
         let _ = appcontainer::delete_profile(&identity);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
@@ -910,7 +1139,7 @@ mod tests {
         apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
         assert!(acl_mutate::dacl_has_any_ace_for_sid(handle, &unrelated_sid_bytes).unwrap(), "unrelated ACE must survive apply");
 
-        remove_grant_with_root(&root, &identity, &sid, &dir).unwrap();
+        remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode).unwrap();
         assert!(acl_mutate::dacl_has_any_ace_for_sid(handle, &unrelated_sid_bytes).unwrap(), "unrelated ACE must survive removal");
 
         let _ = appcontainer::delete_profile(&identity);
@@ -930,7 +1159,7 @@ mod tests {
         let result = delete_profile_if_authority_resolved_with_root(&root, &identity);
         assert!(result.is_err(), "profile deletion must be refused while a grant is in Applied (unresolved) state");
 
-        let _ = remove_grant_with_root(&root, &identity, &sid, &dir);
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode);
         let _ = appcontainer::delete_profile(&identity);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
@@ -944,7 +1173,7 @@ mod tests {
         let sid = appcontainer::ensure_profile(&identity).unwrap();
         let scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadOnly };
         apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
-        remove_grant_with_root(&root, &identity, &sid, &dir).unwrap();
+        remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode).unwrap();
 
         let result = delete_profile_if_authority_resolved_with_root(&root, &identity);
         assert!(result.is_ok(), "profile deletion must succeed once the grant is durably Removed: {result:?}");
@@ -977,16 +1206,16 @@ mod tests {
         let sid = appcontainer::ensure_profile(&identity).unwrap();
 
         // Before any grant: not eligible.
-        let before = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir).unwrap();
+        let before = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir, FilesystemAccessMode::ReadOnly).unwrap();
         assert!(!before, "must not be spawn-eligible before any grant exists");
 
         let scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadOnly };
         apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
 
-        let after = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir).unwrap();
+        let after = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir, scope.access_mode).unwrap();
         assert!(after, "must be spawn-eligible once the grant is genuinely Applied and the real DACL confirms it");
 
-        let _ = remove_grant_with_root(&root, &identity, &sid, &dir);
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode);
         let _ = appcontainer::delete_profile(&identity);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
@@ -1000,9 +1229,9 @@ mod tests {
         let sid = appcontainer::ensure_profile(&identity).unwrap();
         let scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadOnly };
         apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
-        remove_grant_with_root(&root, &identity, &sid, &dir).unwrap();
+        remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode).unwrap();
 
-        let eligible = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir).unwrap();
+        let eligible = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir, scope.access_mode).unwrap();
         assert!(!eligible, "must not be spawn-eligible after the grant has been removed");
 
         let _ = appcontainer::delete_profile(&identity);
@@ -1027,7 +1256,7 @@ mod tests {
         let handle = acl_mutate::raw_handle_of(&opened);
         acl_mutate::remove_ace_for_sid(handle, &sid_bytes).unwrap();
 
-        let eligible = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir).unwrap();
+        let eligible = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir, scope.access_mode).unwrap();
         assert!(!eligible, "Layer 5 must detect the tampered-away ACE even though the journal still claims Applied");
 
         let _ = appcontainer::delete_profile(&identity);
@@ -1054,7 +1283,7 @@ mod tests {
         let handle = acl_mutate::raw_handle_of(&opened);
         acl_mutate::apply_grant_ace(handle, sid_psid, acl_rights::READ_WRITE_MASK, 0x1 | 0x2).unwrap();
 
-        let eligible = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir).unwrap();
+        let eligible = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir, scope.access_mode).unwrap();
         assert!(!eligible, "widened rights must be detected as a mismatch, never treated as healthy");
 
         let _ = appcontainer::delete_profile(&identity);
@@ -1115,7 +1344,7 @@ mod tests {
 
         assert!(!outside_link_target.exists(), "the hard link must NOT have been created outside the granted scope -- the sandboxed child must lack create authority on the outside directory");
 
-        let _ = remove_grant_with_root(&root, &identity, &sid, &inside_dir);
+        let _ = remove_grant_with_root(&root, &identity, &sid, &inside_dir, scope.access_mode);
         let _ = appcontainer::delete_profile(&identity);
         let _ = std::fs::remove_dir_all(&inside_dir);
         let _ = std::fs::remove_dir_all(&outside_dir);
@@ -1164,7 +1393,7 @@ mod tests {
         // test records the observed outcome for future reference.
         eprintln!("hard link inside own scope created: {}", inside_link.exists());
 
-        let _ = remove_grant_with_root(&root, &identity, &sid, &dir);
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode);
         let _ = appcontainer::delete_profile(&identity);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
@@ -1215,7 +1444,7 @@ mod tests {
         assert!(!root.join("appcontainer_write_probe.txt").exists(), "the AppContainer child must not be able to create a file in the journal root");
         assert!(root.join("identity-registry.jsonl").exists(), "the AppContainer child must not be able to delete the identity registry journal");
 
-        let _ = remove_grant_with_root(&root, &identity, &sid, &dir);
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode);
         let _ = appcontainer::delete_profile(&identity);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
@@ -1273,7 +1502,7 @@ mod tests {
 
         drop(_lock);
         let _ = probe_file; // reserved: not needed once the DACL is checked directly
-        let _ = remove_grant_with_root(&root, &identity, &sid, &dir);
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode);
         let _ = appcontainer::delete_profile(&identity);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
@@ -1288,7 +1517,7 @@ mod tests {
         let scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadOnly };
 
         apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
-        remove_grant_with_root(&root, &identity, &sid, &dir).unwrap();
+        remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode).unwrap();
         delete_profile_if_authority_resolved_with_root(&root, &identity).unwrap(); // retires the identity (registry: Active -> Retired)
 
         // Retired identity must not be eligible for the ordinary
@@ -1305,7 +1534,7 @@ mod tests {
         let outcome = apply_grant_with_root(&root, &identity, &sid2, &scope).unwrap();
         assert!(matches!(outcome, ApplyOutcome::Applied), "got {outcome:?}");
 
-        let _ = remove_grant_with_root(&root, &identity, &sid2, &dir);
+        let _ = remove_grant_with_root(&root, &identity, &sid2, &dir, scope.access_mode);
         let _ = appcontainer::delete_profile(&identity);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
@@ -1372,7 +1601,7 @@ mod tests {
         let sid = appcontainer::ensure_profile(&identity).unwrap();
         let scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadOnly };
         apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
-        remove_grant_with_root(&root, &identity, &sid, &dir).unwrap(); // journal now has 4 records: Intent, Applied, RemovalIntent, Removed
+        remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode).unwrap(); // journal now has 4 records: Intent, Applied, RemovalIntent, Removed
 
         let journal_path = trusted_paths::journal_path(&root, &identity, 0);
         let head_path = trusted_paths::head_path(&root, &identity, 0);
@@ -1442,7 +1671,7 @@ mod tests {
 
         // Advance further: remove the grant (journal: + RemovalIntent,
         // Removed -- 4 records, head now attests sequence 3).
-        remove_grant_with_root(&root, &identity, &sid, &dir).unwrap();
+        remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode).unwrap();
 
         // Replay: restore the OLD head (attesting sequence 1) while
         // leaving the CURRENT (4-record) journal untouched. The head
@@ -1469,7 +1698,7 @@ mod tests {
         // itself valid, precisely because that is safe to do.
         assert!(result.is_ok(), "a stale-but-otherwise-valid head must be forward-recovered, not rejected: {result:?}");
         let state = result.unwrap();
-        assert_eq!(state.lifecycle_state, LifecycleState::Removed);
+        assert_eq!(state.scope_states.values().next().unwrap().state, LifecycleState::Removed);
 
         // Confirm the head was actually advanced durably.
         let reread_head = trusted_head::read_head(&head_path).unwrap().unwrap();
@@ -1496,7 +1725,7 @@ mod tests {
         let result = verify_layers_1_through_4(&journal_path, &head_path);
         assert!(matches!(result, Err(LayerFailure::SealedTailMismatch { .. })), "journal present with no head at all must fail closed, got {result:?}");
 
-        let eligible = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir).unwrap();
+        let eligible = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir, scope.access_mode).unwrap();
         assert!(!eligible, "missing head with journal present must never be spawn-eligible");
 
         let _ = appcontainer::delete_profile(&identity);
@@ -1544,7 +1773,7 @@ mod tests {
         let outcome = apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
         assert!(matches!(outcome, ApplyOutcome::Applied));
 
-        let _ = remove_grant_with_root(&root, &identity, &sid, &dir);
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode);
         let _ = appcontainer::delete_profile(&identity);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
@@ -1608,7 +1837,7 @@ mod tests {
         let sid = appcontainer::ensure_profile(&identity).unwrap();
         let scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadOnly };
         apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
-        remove_grant_with_root(&root, &identity, &sid, &dir).unwrap(); // 4 records: Intent, Applied, RemovalIntent, Removed
+        remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode).unwrap(); // 4 records: Intent, Applied, RemovalIntent, Removed
 
         let journal_path = trusted_paths::journal_path(&root, &identity, 0);
         let head_path = trusted_paths::head_path(&root, &identity, 0);
@@ -1679,7 +1908,7 @@ mod tests {
 
         let verified_before = verify_layers_1_through_4(&journal_path, &head_path).unwrap();
         let (prev_seq, prev_hash) = (verified_before.tail_sequence.unwrap(), verified_before.tail_record_hash.clone().unwrap());
-        let scope_snapshot = verified_before.last_scope.clone().unwrap();
+        let scope_snapshot = verified_before.scope_states.values().next().unwrap().active_snapshot.clone().unwrap();
         let removal_intent = AclJournalEvent::RemovalIntentRecorded { registration_identity_hash: trusted_paths::identity_hash(&identity), scope: scope_snapshot };
         journal::append_record(&journal_path, Some((prev_seq, &prev_hash)), removal_intent).unwrap();
         // Deliberately do NOT advance the head here -- this is the
@@ -1692,14 +1921,14 @@ mod tests {
         let result = verify_layers_1_through_4(&journal_path, &head_path);
         assert!(result.is_ok(), "a fully-valid suffix must be forward-recovered: {result:?}");
         let verified_after = result.unwrap();
-        assert_eq!(verified_after.lifecycle_state, LifecycleState::RemovalIntentRecorded);
+        assert_eq!(verified_after.scope_states.values().next().unwrap().state, LifecycleState::RemovalIntentRecorded);
         assert_eq!(verified_after.tail_sequence, Some(2));
 
         let reread_head = trusted_head::read_head(&head_path).unwrap().unwrap();
         assert_eq!(reread_head.tail_sequence, 2, "head must have been durably advanced to match the journal's real tail");
         assert_eq!(reread_head.tail_record_hash, verified_after.tail_record_hash.unwrap());
 
-        let eligible = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir).unwrap();
+        let eligible = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir, scope.access_mode).unwrap();
         assert!(!eligible, "RemovalIntentRecorded (not Applied) must not be spawn-eligible even after forward recovery");
 
         let _ = appcontainer::delete_profile(&identity);
@@ -1726,7 +1955,7 @@ mod tests {
         // broken.
         let verified_before = verify_layers_1_through_4(&journal_path, &head_path).unwrap();
         let (prev_seq, prev_hash) = (verified_before.tail_sequence.unwrap(), verified_before.tail_record_hash.clone().unwrap());
-        let scope_snapshot = verified_before.last_scope.clone().unwrap();
+        let scope_snapshot = verified_before.scope_states.values().next().unwrap().active_snapshot.clone().unwrap();
         let second_applied = AclJournalEvent::GrantApplied { registration_identity_hash: trusted_paths::identity_hash(&identity), scope: scope_snapshot };
         journal::append_record(&journal_path, Some((prev_seq, &prev_hash)), second_applied).unwrap();
 
@@ -1779,10 +2008,10 @@ mod tests {
         // Confirm no stray prior-attempt ACE confuses the final state:
         // the real DACL must show EXACTLY the intended grant, verified
         // via the same spawn-eligibility gate production code uses.
-        let eligible = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir).unwrap();
+        let eligible = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir, scope.access_mode).unwrap();
         assert!(eligible, "after a successful retry, the scope must be genuinely spawn-eligible");
 
-        let _ = remove_grant_with_root(&root, &identity, &sid, &dir);
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode);
         let _ = appcontainer::delete_profile(&identity);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
@@ -1843,7 +2072,7 @@ mod tests {
         let outcome = apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
         assert!(matches!(outcome, ApplyOutcome::Applied));
 
-        let _ = remove_grant_with_root(&root, &identity, &sid, &dir);
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode);
         let _ = appcontainer::delete_profile(&identity);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
@@ -1862,7 +2091,7 @@ mod tests {
         let evidence = identity_registry::resolve_identity_evidence(&trusted_paths::identity_registry_journal_path(&root), &trusted_paths::identity_registry_head_path(&root), &id_hash);
         assert_eq!(evidence, IdentityEvidence::Active { generation: 0 });
 
-        let _ = remove_grant_with_root(&root, &identity, &sid, &dir);
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode);
         let _ = appcontainer::delete_profile(&identity);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
@@ -1888,7 +2117,7 @@ mod tests {
         let retry = apply_grant_with_root(&root, &identity, &sid, &scope);
         assert!(retry.is_err(), "a missing journal for an Active-registered generation must never be silently re-created, got {retry:?}");
 
-        let eligible = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir).unwrap();
+        let eligible = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir, scope.access_mode).unwrap();
         assert!(!eligible);
 
         let _ = appcontainer::delete_profile(&identity);
@@ -1936,7 +2165,7 @@ mod tests {
         let outcome = apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
         assert!(matches!(outcome, ApplyOutcome::Applied));
 
-        let _ = remove_grant_with_root(&root, &identity, &sid, &dir);
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode);
         let _ = appcontainer::delete_profile(&identity);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
@@ -1950,7 +2179,7 @@ mod tests {
         let sid = appcontainer::ensure_profile(&identity).unwrap();
         let scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadOnly };
         apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
-        remove_grant_with_root(&root, &identity, &sid, &dir).unwrap();
+        remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode).unwrap();
         delete_profile_if_authority_resolved_with_root(&root, &identity).unwrap(); // retires
 
         let sid2 = appcontainer::ensure_profile(&identity).unwrap(); // a fresh profile under the SAME name/identity
@@ -1974,7 +2203,7 @@ mod tests {
         let sid = appcontainer::ensure_profile(&identity).unwrap();
         let scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadOnly };
         apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
-        remove_grant_with_root(&root, &identity, &sid, &dir).unwrap();
+        remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode).unwrap();
         delete_profile_if_authority_resolved_with_root(&root, &identity).unwrap(); // Retired, generation 0
 
         // Scenario A: crash simulated by simply NOT calling
@@ -1997,7 +2226,7 @@ mod tests {
         let sid = appcontainer::ensure_profile(&identity).unwrap();
         let scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadOnly };
         apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
-        remove_grant_with_root(&root, &identity, &sid, &dir).unwrap();
+        remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode).unwrap();
         delete_profile_if_authority_resolved_with_root(&root, &identity).unwrap(); // Retired, generation 0
 
         // Scenario B: simulate "new generation journal file created"
@@ -2029,7 +2258,7 @@ mod tests {
         let sid = appcontainer::ensure_profile(&identity).unwrap();
         let scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadOnly };
         apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
-        remove_grant_with_root(&root, &identity, &sid, &dir).unwrap();
+        remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode).unwrap();
         delete_profile_if_authority_resolved_with_root(&root, &identity).unwrap();
 
         // Scenario C: the registry's OWN Reactivated transition is
@@ -2067,7 +2296,7 @@ mod tests {
         let gen1_journal_path = trusted_paths::journal_path(&root, &identity, 1);
         assert!(gen1_journal_path.exists(), "generation 1 must have its own, fresh journal");
 
-        let _ = remove_grant_with_root(&root, &identity, &sid2, &dir);
+        let _ = remove_grant_with_root(&root, &identity, &sid2, &dir, scope.access_mode);
         let _ = appcontainer::delete_profile(&identity);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
@@ -2081,7 +2310,7 @@ mod tests {
         let sid = appcontainer::ensure_profile(&identity).unwrap();
         let scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadOnly };
         apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
-        remove_grant_with_root(&root, &identity, &sid, &dir).unwrap();
+        remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode).unwrap();
         delete_profile_if_authority_resolved_with_root(&root, &identity).unwrap();
 
         let gen0_journal_contents_before = std::fs::read_to_string(trusted_paths::journal_path(&root, &identity, 0)).unwrap();
@@ -2102,7 +2331,7 @@ mod tests {
         let gen1_head = trusted_head::read_head(&trusted_paths::head_path(&root, &identity, 1)).unwrap();
         assert!(gen1_head.is_some(), "new generation's journal/head must be coherent after use");
 
-        let _ = remove_grant_with_root(&root, &identity, &sid2, &dir);
+        let _ = remove_grant_with_root(&root, &identity, &sid2, &dir, scope.access_mode);
         let _ = appcontainer::delete_profile(&identity);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
@@ -2194,7 +2423,8 @@ mod tests {
                     let head_path = trusted_paths::head_path(&root, &identity, 0);
                     let verified = verify_layers_1_through_4(&journal_path, &head_path).unwrap();
                     let (prev_seq, prev_hash) = (verified.tail_sequence.unwrap(), verified.tail_record_hash.unwrap());
-                    let removal_intent = AclJournalEvent::RemovalIntentRecorded { registration_identity_hash: trusted_paths::identity_hash(&identity), scope: verified.last_scope.unwrap() };
+                    let active_snapshot = verified.scope_states.values().next().unwrap().active_snapshot.clone().unwrap();
+                    let removal_intent = AclJournalEvent::RemovalIntentRecorded { registration_identity_hash: trusted_paths::identity_hash(&identity), scope: active_snapshot };
                     let record = journal::append_record(&journal_path, Some((prev_seq, &prev_hash)), removal_intent).unwrap();
                     let head = TrustedHead::new(trusted_paths::identity_hash(&identity), record.sequence, record.record_hash);
                     trusted_head::write_head_durably(&head_path, &head).unwrap();
@@ -2202,7 +2432,7 @@ mod tests {
                 Tamper::LeaveRemoved => {
                     let scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadOnly };
                     apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
-                    remove_grant_with_root(&root, &identity, &sid, &dir).unwrap();
+                    remove_grant_with_root(&root, &identity, &sid, &dir, FilesystemAccessMode::ReadOnly).unwrap();
                 }
                 _ => {
                     let scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadOnly };
@@ -2227,7 +2457,8 @@ mod tests {
                     let head_path = trusted_paths::head_path(&root, &identity, 0);
                     let verified = verify_layers_1_through_4(&journal_path, &head_path).unwrap();
                     let (prev_seq, prev_hash) = (verified.tail_sequence.unwrap(), verified.tail_record_hash.unwrap());
-                    let bad_event = AclJournalEvent::GrantApplied { registration_identity_hash: trusted_paths::identity_hash(&identity), scope: verified.last_scope.unwrap() };
+                    let active_snapshot = verified.scope_states.values().next().unwrap().active_snapshot.clone().unwrap();
+                    let bad_event = AclJournalEvent::GrantApplied { registration_identity_hash: trusted_paths::identity_hash(&identity), scope: active_snapshot };
                     let record = journal::append_record(&journal_path, Some((prev_seq, &prev_hash)), bad_event).unwrap();
                     let head = TrustedHead::new(trusted_paths::identity_hash(&identity), record.sequence, record.record_hash);
                     trusted_head::write_head_durably(&head_path, &head).unwrap();
@@ -2249,10 +2480,10 @@ mod tests {
                 _ => {}
             }
 
-            let eligible = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir).unwrap();
+            let eligible = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir, FilesystemAccessMode::ReadOnly).unwrap();
             assert!(!eligible, "case must NOT be spawn-eligible");
 
-            let _ = remove_grant_with_root(&root, &identity, &sid, &dir);
+            let _ = remove_grant_with_root(&root, &identity, &sid, &dir, FilesystemAccessMode::ReadOnly);
             let _ = appcontainer::delete_profile(&identity);
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_dir_all(&root);
@@ -2268,10 +2499,10 @@ mod tests {
         let scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadOnly };
         apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
 
-        let eligible = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir).unwrap();
+        let eligible = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir, scope.access_mode).unwrap();
         assert!(eligible, "Active identity + coherent journal/head + terminal Applied + exact real DACL match must be spawn-eligible");
 
-        let _ = remove_grant_with_root(&root, &identity, &sid, &dir);
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir, scope.access_mode);
         let _ = appcontainer::delete_profile(&identity);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&root);
@@ -2299,5 +2530,781 @@ mod tests {
             let _ = windows::Win32::Foundation::CloseHandle(handle);
         }
         result.0 == 0
+    }
+
+    // =====================================================================
+    // M8.3.1: multi-scope lifecycle correctness & recoverability.
+    // =====================================================================
+
+    /// The mandatory core regression (M8.3.1 design report, M8.4r3's own
+    /// real-world finding): two DIFFERENT real filesystem objects,
+    /// granted under the SAME registration identity, must both reach
+    /// Applied, remain independently verifiable, and be independently
+    /// revocable -- the exact sequence that, under the pre-M8.3.1 flat
+    /// single-state validator, silently corrupted the journal on the
+    /// second grant and left both AppContainer ACEs permanently stuck
+    /// with no public recovery path.
+    #[test]
+    fn m831_two_different_objects_under_one_identity_both_applied_and_independently_manageable() {
+        let root = unique_test_root();
+        let dir_a = unique_test_dir();
+        let dir_b = unique_test_dir();
+        let identity = unique_identity("M8C1");
+        let sid = appcontainer::ensure_profile(&identity).unwrap();
+
+        let scope_a = FilesystemScope { path: dir_a.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+        let scope_b = FilesystemScope { path: dir_b.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+
+        let outcome_a = apply_grant_with_root(&root, &identity, &sid, &scope_a).unwrap();
+        assert!(matches!(outcome_a, ApplyOutcome::Applied), "got {outcome_a:?}");
+        let outcome_b = apply_grant_with_root(&root, &identity, &sid, &scope_b).unwrap();
+        assert!(matches!(outcome_b, ApplyOutcome::Applied), "got {outcome_b:?}");
+
+        // Layers 1-4 must still succeed for the WHOLE registration after
+        // the second grant -- this is precisely the call that used to
+        // fail with SemanticViolation under the pre-fix flat validator.
+        let journal_path = trusted_paths::journal_path(&root, &identity, 0);
+        let head_path = trusted_paths::head_path(&root, &identity, 0);
+        let verified = verify_layers_1_through_4(&journal_path, &head_path);
+        assert!(verified.is_ok(), "both objects' independent histories must remain globally valid: {verified:?}");
+
+        assert!(scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir_a, FilesystemAccessMode::ReadOnly).unwrap(), "A must be independently spawn-eligible");
+        assert!(scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir_b, FilesystemAccessMode::ReadOnly).unwrap(), "B must be independently spawn-eligible");
+
+        remove_grant_with_root(&root, &identity, &sid, &dir_a, FilesystemAccessMode::ReadOnly).unwrap();
+        assert!(!scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir_a, FilesystemAccessMode::ReadOnly).unwrap(), "A must no longer be eligible after its own revoke");
+        assert!(scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir_b, FilesystemAccessMode::ReadOnly).unwrap(), "B must remain UNTOUCHED and still eligible after A's revoke");
+
+        remove_grant_with_root(&root, &identity, &sid, &dir_b, FilesystemAccessMode::ReadOnly).unwrap();
+        assert!(!scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir_b, FilesystemAccessMode::ReadOnly).unwrap());
+
+        let retire_result = delete_profile_if_authority_resolved_with_root(&root, &identity);
+        assert!(retire_result.is_ok(), "retirement must succeed once every object is Removed: {retire_result:?}");
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // --- mode semantics ---
+
+    #[test]
+    fn m831_readonly_applied_then_readwrite_grant_on_same_object_is_rejected_before_revoke() {
+        let root = unique_test_root();
+        let dir = unique_test_dir();
+        let identity = unique_identity("M8MA");
+        let sid = appcontainer::ensure_profile(&identity).unwrap();
+
+        let ro_scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+        apply_grant_with_root(&root, &identity, &sid, &ro_scope).unwrap();
+
+        let rw_scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadWrite };
+        let result = apply_grant_with_root(&root, &identity, &sid, &rw_scope);
+        assert!(result.is_err(), "a ReadWrite grant on an already-ReadOnly-Applied object must be rejected before any revoke, got {result:?}");
+
+        // The original RO authority must remain intact and untouched.
+        assert!(scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir, FilesystemAccessMode::ReadOnly).unwrap(), "the original ReadOnly grant must remain Applied and eligible");
+
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir, FilesystemAccessMode::ReadOnly);
+        let _ = appcontainer::delete_profile(&identity);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m831_readwrite_applied_then_readonly_grant_on_same_object_is_rejected_before_revoke() {
+        let root = unique_test_root();
+        let dir = unique_test_dir();
+        let identity = unique_identity("M8MB");
+        let sid = appcontainer::ensure_profile(&identity).unwrap();
+
+        let rw_scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadWrite };
+        apply_grant_with_root(&root, &identity, &sid, &rw_scope).unwrap();
+
+        let ro_scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+        let result = apply_grant_with_root(&root, &identity, &sid, &ro_scope);
+        assert!(result.is_err(), "a ReadOnly grant on an already-ReadWrite-Applied object must be rejected before any revoke, got {result:?}");
+
+        assert!(scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir, FilesystemAccessMode::ReadWrite).unwrap(), "the original ReadWrite grant must remain Applied and eligible");
+
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir, FilesystemAccessMode::ReadWrite);
+        let _ = appcontainer::delete_profile(&identity);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m831_revoke_with_wrong_access_mode_is_rejected_and_real_grant_survives() {
+        let root = unique_test_root();
+        let dir = unique_test_dir();
+        let identity = unique_identity("M8WM");
+        let sid = appcontainer::ensure_profile(&identity).unwrap();
+
+        let scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+        apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
+
+        let wrong_mode_result = remove_grant_with_root(&root, &identity, &sid, &dir, FilesystemAccessMode::ReadWrite);
+        assert!(wrong_mode_result.is_err(), "revoking with the WRONG mode must be rejected, got {wrong_mode_result:?}");
+
+        // The real grant must be completely untouched by the rejected attempt.
+        assert!(scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir, FilesystemAccessMode::ReadOnly).unwrap(), "the real ReadOnly grant must survive a wrong-mode revoke attempt untouched");
+
+        remove_grant_with_root(&root, &identity, &sid, &dir, FilesystemAccessMode::ReadOnly).unwrap();
+        let _ = appcontainer::delete_profile(&identity);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m831_eligibility_with_wrong_requested_mode_is_false() {
+        let root = unique_test_root();
+        let dir = unique_test_dir();
+        let identity = unique_identity("M8WE");
+        let sid = appcontainer::ensure_profile(&identity).unwrap();
+
+        let scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+        apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
+
+        let eligible_right_mode = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir, FilesystemAccessMode::ReadOnly).unwrap();
+        assert!(eligible_right_mode, "the correct mode must be eligible");
+        let eligible_wrong_mode = scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir, FilesystemAccessMode::ReadWrite).unwrap();
+        assert!(!eligible_wrong_mode, "ReadWrite must NEVER be implicitly satisfied by a ReadOnly-Applied grant");
+
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir, FilesystemAccessMode::ReadOnly);
+        let _ = appcontainer::delete_profile(&identity);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // --- mutable write-side semantic state / append gate ---
+
+    #[test]
+    fn m831_intent_then_applied_within_one_apply_grant_call_succeeds_via_local_mutable_state() {
+        // Regression guard for the bug caught in design review (M8.3.1a
+        // §4): if the in-memory scope_states map were NOT updated after
+        // the Intent event's own durable write, the SAME call's later
+        // Applied event would wrongly see stale (Genesis/absent) state
+        // and be rejected. A single successful `Ok(Applied)` return from
+        // one `apply_grant_with_root` call IS the proof this works,
+        // since that function internally appends BOTH events.
+        let root = unique_test_root();
+        let dir = unique_test_dir();
+        let identity = unique_identity("M8MU");
+        let sid = appcontainer::ensure_profile(&identity).unwrap();
+        let scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+
+        let outcome = apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
+        assert!(matches!(outcome, ApplyOutcome::Applied), "Intent->Applied within one call must succeed via the updated local map, got {outcome:?}");
+
+        let journal_path = trusted_paths::journal_path(&root, &identity, 0);
+        let records = journal::read_all_records(&journal_path).unwrap();
+        assert_eq!(records.len(), 2, "exactly Intent + Applied, both durably written by the one call");
+
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir, FilesystemAccessMode::ReadOnly);
+        let _ = appcontainer::delete_profile(&identity);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m831_rejected_semantic_append_leaves_journal_head_and_memory_unchanged() {
+        let root = unique_test_root();
+        let dir = unique_test_dir();
+        let identity = unique_identity("M8NT");
+        let sid = appcontainer::ensure_profile(&identity).unwrap();
+        let scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+        apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
+
+        let journal_path = trusted_paths::journal_path(&root, &identity, 0);
+        let head_path = trusted_paths::head_path(&root, &identity, 0);
+        let journal_bytes_before = std::fs::read(&journal_path).unwrap();
+        let head_bytes_before = std::fs::read(&head_path).unwrap();
+
+        // Force a rejected semantic append directly: Applied -> Applied
+        // (illegal) for the SAME object, via the low-level primitive
+        // (bypassing apply_grant_with_root's own control flow, which
+        // would never construct this on its own -- this is testing the
+        // gate itself, same discipline as the existing
+        // `integrity_hash_valid_but_semantically_invalid_sequence_is_rejected_by_verify_layers_1_through_4` test).
+        let verified = verify_layers_1_through_4(&journal_path, &head_path).unwrap();
+        let mut scope_states = verified.scope_states.clone();
+        let active_snapshot = scope_states.values().next().unwrap().active_snapshot.clone().unwrap();
+        let bad_event = AclJournalEvent::GrantApplied { registration_identity_hash: trusted_paths::identity_hash(&identity), scope: active_snapshot };
+        let id_hash = trusted_paths::identity_hash(&identity);
+        let result = append_semantically_validated_event(&journal_path, &head_path, &mut scope_states, verified.tail_sequence.zip(verified.tail_record_hash.as_deref()), &id_hash, bad_event);
+        assert!(result.is_err(), "Applied -> Applied must be rejected BEFORE any durable write, got {result:?}");
+
+        let journal_bytes_after = std::fs::read(&journal_path).unwrap();
+        let head_bytes_after = std::fs::read(&head_path).unwrap();
+        assert_eq!(journal_bytes_before, journal_bytes_after, "a rejected semantic append must leave the journal file byte-for-byte unchanged");
+        assert_eq!(head_bytes_before, head_bytes_after, "a rejected semantic append must leave the head file byte-for-byte unchanged");
+        assert_eq!(scope_states, verified.scope_states, "a rejected semantic append must leave the in-memory map unchanged");
+
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir, FilesystemAccessMode::ReadOnly);
+        let _ = appcontainer::delete_profile(&identity);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // --- global vs. scope-local failure ---
+
+    #[test]
+    fn m831_a_applied_b_realization_incomplete_leaves_a_eligible() {
+        let root = unique_test_root();
+        let dir_a = unique_test_dir();
+        let dir_b = unique_test_dir();
+        let identity = unique_identity("M8PV");
+        let sid = appcontainer::ensure_profile(&identity).unwrap();
+
+        let scope_a = FilesystemScope { path: dir_a.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+        apply_grant_with_root(&root, &identity, &sid, &scope_a).unwrap();
+
+        // Force B into RealizationIncomplete: a hard-linked existing
+        // descendant inside B's own root (same technique as the
+        // existing `apply_grant_excludes_a_hard_linked_existing_descendant_and_marks_incomplete` test).
+        let real = dir_b.join("real.txt");
+        std::fs::write(&real, b"x").unwrap();
+        let alias = dir_b.join("alias.txt");
+        std::fs::hard_link(&real, &alias).unwrap();
+        let scope_b = FilesystemScope { path: dir_b.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+        let outcome_b = apply_grant_with_root(&root, &identity, &sid, &scope_b).unwrap();
+        assert!(matches!(outcome_b, ApplyOutcome::Incomplete { .. }), "got {outcome_b:?}");
+
+        // The registration-wide journal is still semantically VALID
+        // (both A's and B's own sub-sequences are individually legal),
+        // so A must remain eligible.
+        let journal_path = trusted_paths::journal_path(&root, &identity, 0);
+        let head_path = trusted_paths::head_path(&root, &identity, 0);
+        assert!(verify_layers_1_through_4(&journal_path, &head_path).is_ok(), "A Applied + B RealizationIncomplete is a VALID journal, not corruption");
+        assert!(scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir_a, FilesystemAccessMode::ReadOnly).unwrap(), "A must remain eligible while B is independently RealizationIncomplete");
+        assert!(!scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir_b, FilesystemAccessMode::ReadOnly).unwrap(), "B itself is not eligible (RealizationIncomplete, not Applied)");
+
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir_a, FilesystemAccessMode::ReadOnly);
+        let _ = appcontainer::delete_profile(&identity);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m831_semantically_impossible_b_sequence_makes_a_also_ineligible_globally() {
+        let root = unique_test_root();
+        let dir_a = unique_test_dir();
+        let dir_b = unique_test_dir();
+        let identity = unique_identity("M8GF");
+        let sid = appcontainer::ensure_profile(&identity).unwrap();
+
+        let scope_a = FilesystemScope { path: dir_a.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+        apply_grant_with_root(&root, &identity, &sid, &scope_a).unwrap();
+
+        // Corrupt B's own sub-sequence directly: a bare GrantApplied for
+        // B with no prior Intent -- impossible per the unchanged
+        // five-state table, appended directly to bypass apply_grant's
+        // own (correct) refusal to ever construct this.
+        let journal_path = trusted_paths::journal_path(&root, &identity, 0);
+        let head_path = trusted_paths::head_path(&root, &identity, 0);
+        let verified = verify_layers_1_through_4(&journal_path, &head_path).unwrap();
+        let (prev_seq, prev_hash) = (verified.tail_sequence.unwrap(), verified.tail_record_hash.clone().unwrap());
+        let opened_b = acl_mutate::open_entry_no_follow(&dir_b).unwrap();
+        let b_snapshot = capture_scope_snapshot(&opened_b, &dir_b, FilesystemAccessMode::ReadOnly).unwrap();
+        let bad_event = AclJournalEvent::GrantApplied { registration_identity_hash: trusted_paths::identity_hash(&identity), scope: b_snapshot };
+        let record = journal::append_record(&journal_path, Some((prev_seq, &prev_hash)), bad_event).unwrap();
+        let head = TrustedHead::new(trusted_paths::identity_hash(&identity), record.sequence, record.record_hash);
+        trusted_head::write_head_durably(&head_path, &head).unwrap();
+
+        // Layers 1-4 must now fail GLOBALLY -- never a partial map.
+        let result = verify_layers_1_through_4(&journal_path, &head_path);
+        assert!(matches!(result, Err(LayerFailure::SemanticViolation { .. })), "got {result:?}");
+
+        // A's own eligibility must ALSO be false -- NOT scope-local
+        // tolerance; a corrupt sub-sequence anywhere fails Layer 4 for
+        // the whole registration.
+        assert!(!scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir_a, FilesystemAccessMode::ReadOnly).unwrap(), "A must ALSO be ineligible when B's own sub-sequence is semantically impossible -- this is global failure, not scope-local isolation");
+
+        let _ = appcontainer::delete_profile(&identity);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // --- compatibility with the historical bug shape ---
+
+    #[test]
+    fn m831_historical_old_bug_shape_validates_as_both_objects_applied() {
+        // The EXACT sequence the pre-fix flat validator rejected on the
+        // NEXT touch of the identity (M8.4r3 recon finding): Intent(A),
+        // Applied(A), Intent(B), Applied(B), all under one identity, A
+        // and B being two DIFFERENT real objects. Constructed directly
+        // via the journal primitive to simulate "this exact sequence
+        // already exists on disk from before the fix" -- not via
+        // apply_grant_with_root (which, post-fix, would produce this
+        // same sequence anyway, proven by the core regression test
+        // above; this test specifically proves the VALIDATOR accepts
+        // the sequence on its own, independent of how it was produced).
+        let root = unique_test_root();
+        let dir_a = unique_test_dir();
+        let dir_b = unique_test_dir();
+        let identity = unique_identity("M8OB");
+        let id_hash = trusted_paths::identity_hash(&identity);
+
+        let opened_a = acl_mutate::open_entry_no_follow(&dir_a).unwrap();
+        let snap_a = capture_scope_snapshot(&opened_a, &dir_a, FilesystemAccessMode::ReadOnly).unwrap();
+        let opened_b = acl_mutate::open_entry_no_follow(&dir_b).unwrap();
+        let snap_b = capture_scope_snapshot(&opened_b, &dir_b, FilesystemAccessMode::ReadOnly).unwrap();
+
+        let journal_path = trusted_paths::journal_path(&root, &identity, 0);
+        let head_path = trusted_paths::head_path(&root, &identity, 0);
+
+        let r0 = journal::append_record(&journal_path, None, AclJournalEvent::GrantIntentRecorded { registration_identity_hash: id_hash.clone(), scope: snap_a.clone() }).unwrap();
+        let r1 = journal::append_record(&journal_path, Some((r0.sequence, &r0.record_hash)), AclJournalEvent::GrantApplied { registration_identity_hash: id_hash.clone(), scope: snap_a.clone() }).unwrap();
+        let r2 = journal::append_record(&journal_path, Some((r1.sequence, &r1.record_hash)), AclJournalEvent::GrantIntentRecorded { registration_identity_hash: id_hash.clone(), scope: snap_b.clone() }).unwrap();
+        let r3 = journal::append_record(&journal_path, Some((r2.sequence, &r2.record_hash)), AclJournalEvent::GrantApplied { registration_identity_hash: id_hash.clone(), scope: snap_b.clone() }).unwrap();
+        let head = TrustedHead::new(id_hash, r3.sequence, r3.record_hash);
+        trusted_head::write_head_durably(&head_path, &head).unwrap();
+
+        let result = verify_layers_1_through_4(&journal_path, &head_path);
+        assert!(result.is_ok(), "the historical bug-shape sequence must now validate successfully, got {result:?}");
+        let verified = result.unwrap();
+        assert_eq!(verified.scope_state(&ScopeKey::from_snapshot(&snap_a)).state, LifecycleState::Applied);
+        assert_eq!(verified.scope_state(&ScopeKey::from_snapshot(&snap_b)).state, LifecycleState::Applied);
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m831_same_object_applied_to_applied_remains_rejected() {
+        let root = unique_test_root();
+        let dir = unique_test_dir();
+        let identity = unique_identity("M8AA");
+        let sid = appcontainer::ensure_profile(&identity).unwrap();
+        let scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+        apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
+
+        let journal_path = trusted_paths::journal_path(&root, &identity, 0);
+        let head_path = trusted_paths::head_path(&root, &identity, 0);
+        let verified = verify_layers_1_through_4(&journal_path, &head_path).unwrap();
+        let (prev_seq, prev_hash) = (verified.tail_sequence.unwrap(), verified.tail_record_hash.clone().unwrap());
+        let active_snapshot = verified.scope_states.values().next().unwrap().active_snapshot.clone().unwrap();
+        let second_applied = AclJournalEvent::GrantApplied { registration_identity_hash: trusted_paths::identity_hash(&identity), scope: active_snapshot };
+        journal::append_record(&journal_path, Some((prev_seq, &prev_hash)), second_applied).unwrap();
+
+        let result = verify_layers_1_through_4(&journal_path, &head_path);
+        assert!(matches!(result, Err(LayerFailure::SemanticViolation { .. })), "same-object Applied -> Applied must remain rejected under the multi-scope model, got {result:?}");
+
+        let _ = appcontainer::delete_profile(&identity);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m831_snapshot_mismatch_within_one_active_lifecycle_is_rejected() {
+        let root = unique_test_root();
+        let dir = unique_test_dir();
+        let identity = unique_identity("M8SM");
+        let sid = appcontainer::ensure_profile(&identity).unwrap();
+        let scope = FilesystemScope { path: dir.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+        apply_grant_with_root(&root, &identity, &sid, &scope).unwrap();
+
+        let journal_path = trusted_paths::journal_path(&root, &identity, 0);
+        let head_path = trusted_paths::head_path(&root, &identity, 0);
+        let verified = verify_layers_1_through_4(&journal_path, &head_path).unwrap();
+        let (prev_seq, prev_hash) = (verified.tail_sequence.unwrap(), verified.tail_record_hash.clone().unwrap());
+
+        // A RemovalIntentRecorded naming the SAME object identity but a
+        // DIFFERENT access_mode than the active Applied snapshot --
+        // hash-chain-valid, but semantically a snapshot mismatch.
+        let mut mismatched_scope = verified.scope_states.values().next().unwrap().active_snapshot.clone().unwrap();
+        mismatched_scope.access_mode = FilesystemAccessMode::ReadWrite;
+        let bad_removal = AclJournalEvent::RemovalIntentRecorded { registration_identity_hash: trusted_paths::identity_hash(&identity), scope: mismatched_scope };
+        journal::append_record(&journal_path, Some((prev_seq, &prev_hash)), bad_removal).unwrap();
+
+        let result = verify_layers_1_through_4(&journal_path, &head_path);
+        assert!(matches!(result, Err(LayerFailure::SemanticViolation { .. })), "a mode-mismatched event within one active lifecycle attempt must be rejected, got {result:?}");
+
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir, FilesystemAccessMode::ReadOnly); // best-effort cleanup; journal is now corrupted so this may itself fail
+        let _ = appcontainer::delete_profile(&identity);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // --- plural (all-of) eligibility helper ---
+
+    #[test]
+    fn m831_plural_eligibility_true_only_when_every_requested_pair_matches_exactly() {
+        let root = unique_test_root();
+        let dir_a = unique_test_dir();
+        let dir_b = unique_test_dir();
+        let identity = unique_identity("M8PL");
+        let sid = appcontainer::ensure_profile(&identity).unwrap();
+
+        let scope_a = FilesystemScope { path: dir_a.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+        let scope_b = FilesystemScope { path: dir_b.clone(), access_mode: FilesystemAccessMode::ReadWrite };
+        apply_grant_with_root(&root, &identity, &sid, &scope_a).unwrap();
+        apply_grant_with_root(&root, &identity, &sid, &scope_b).unwrap();
+
+        let both_correct = scopes_are_spawn_eligible_with_root(&root, &identity, &sid, &[(dir_a.as_path(), FilesystemAccessMode::ReadOnly), (dir_b.as_path(), FilesystemAccessMode::ReadWrite)]).unwrap();
+        assert!(both_correct, "both pairs exactly matching their real Applied authority must be eligible together");
+
+        let one_wrong_mode = scopes_are_spawn_eligible_with_root(&root, &identity, &sid, &[(dir_a.as_path(), FilesystemAccessMode::ReadWrite), (dir_b.as_path(), FilesystemAccessMode::ReadWrite)]).unwrap();
+        assert!(!one_wrong_mode, "one pair requesting the WRONG mode must fail the WHOLE set, not just that pair");
+
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir_a, FilesystemAccessMode::ReadOnly);
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir_b, FilesystemAccessMode::ReadWrite);
+        let _ = appcontainer::delete_profile(&identity);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m831_plural_eligibility_false_when_one_requested_scope_was_never_granted() {
+        let root = unique_test_root();
+        let dir_a = unique_test_dir();
+        let dir_b = unique_test_dir(); // never granted at all
+        let identity = unique_identity("M8PM");
+        let sid = appcontainer::ensure_profile(&identity).unwrap();
+
+        let scope_a = FilesystemScope { path: dir_a.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+        apply_grant_with_root(&root, &identity, &sid, &scope_a).unwrap();
+
+        let result = scopes_are_spawn_eligible_with_root(&root, &identity, &sid, &[(dir_a.as_path(), FilesystemAccessMode::ReadOnly), (dir_b.as_path(), FilesystemAccessMode::ReadOnly)]).unwrap();
+        assert!(!result, "a requested scope that was never granted must fail the whole set");
+
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir_a, FilesystemAccessMode::ReadOnly);
+        let _ = appcontainer::delete_profile(&identity);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m831_plural_eligibility_false_on_tampered_dacl_for_one_requested_scope() {
+        let root = unique_test_root();
+        let dir_a = unique_test_dir();
+        let dir_b = unique_test_dir();
+        let identity = unique_identity("M8PT");
+        let sid = appcontainer::ensure_profile(&identity).unwrap();
+
+        let scope_a = FilesystemScope { path: dir_a.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+        let scope_b = FilesystemScope { path: dir_b.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+        apply_grant_with_root(&root, &identity, &sid, &scope_a).unwrap();
+        apply_grant_with_root(&root, &identity, &sid, &scope_b).unwrap();
+
+        // Tamper B's real DACL directly (remove the ACE Layer 5 expects).
+        let sid_bytes = sid_bytes_of(&sid).unwrap();
+        let opened_b = acl_mutate::open_entry_no_follow(&dir_b).unwrap();
+        let handle_b = acl_mutate::raw_handle_of(&opened_b);
+        acl_mutate::remove_ace_for_sid(handle_b, &sid_bytes).unwrap();
+
+        let result = scopes_are_spawn_eligible_with_root(&root, &identity, &sid, &[(dir_a.as_path(), FilesystemAccessMode::ReadOnly), (dir_b.as_path(), FilesystemAccessMode::ReadOnly)]).unwrap();
+        assert!(!result, "a tampered real DACL on ONE requested scope must fail the WHOLE set, even though A's own journal state and DACL remain genuinely valid");
+
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir_a, FilesystemAccessMode::ReadOnly);
+        let _ = appcontainer::delete_profile(&identity);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // --- retirement with mixed scope states ---
+
+    #[test]
+    fn m831_retirement_refused_while_any_scope_remains_applied() {
+        let root = unique_test_root();
+        let dir_a = unique_test_dir();
+        let dir_b = unique_test_dir();
+        let identity = unique_identity("M8RR");
+        let sid = appcontainer::ensure_profile(&identity).unwrap();
+
+        let scope_a = FilesystemScope { path: dir_a.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+        let scope_b = FilesystemScope { path: dir_b.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+        apply_grant_with_root(&root, &identity, &sid, &scope_a).unwrap();
+        apply_grant_with_root(&root, &identity, &sid, &scope_b).unwrap();
+
+        remove_grant_with_root(&root, &identity, &sid, &dir_a, FilesystemAccessMode::ReadOnly).unwrap(); // A Removed, B still Applied
+
+        let result = delete_profile_if_authority_resolved_with_root(&root, &identity);
+        assert!(result.is_err(), "retirement must be refused while B remains Applied, got {result:?}");
+
+        remove_grant_with_root(&root, &identity, &sid, &dir_b, FilesystemAccessMode::ReadOnly).unwrap();
+        let result2 = delete_profile_if_authority_resolved_with_root(&root, &identity);
+        assert!(result2.is_ok(), "retirement must succeed once BOTH objects are Removed: {result2:?}");
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // =====================================================================
+    // M8.3.1 conditional-pass closure: multi-scope crash/recovery. These
+    // three tests exercise the ACL multi-scope journal/state map
+    // DIRECTLY (registration-wide journal + per-scope semantic map +
+    // per-scope Layer 5 reality together) -- the pre-existing
+    // `safe_forward_recovery_*`/`reactivation_crash_*` tests prove the
+    // registration-wide durability PRIMITIVES still work, but say
+    // nothing about whether a crash mid-lifecycle for one object
+    // preserves another, independently-valid object's own state. These
+    // do.
+    // =====================================================================
+
+    #[test]
+    fn m831_a_applied_crash_after_intent_b_preserves_a_and_lets_b_resume() {
+        let root = unique_test_root();
+        let dir_a = unique_test_dir();
+        let dir_b = unique_test_dir();
+        let identity = unique_identity("M8C2");
+        let sid = appcontainer::ensure_profile(&identity).unwrap();
+
+        // 1. Grant A completely -> Applied, via the real, unmodified API.
+        let scope_a = FilesystemScope { path: dir_a.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+        apply_grant_with_root(&root, &identity, &sid, &scope_a).unwrap();
+
+        let journal_path = trusted_paths::journal_path(&root, &identity, 0);
+        let head_path = trusted_paths::head_path(&root, &identity, 0);
+
+        // Capture A's real DACL state right after it reaches Applied, to
+        // compare bit-for-bit after B's crash/recovery below.
+        let sid_bytes = sid_bytes_of(&sid).unwrap();
+        let opened_a_before = acl_mutate::open_entry_no_follow(&dir_a).unwrap();
+        let handle_a_before = acl_mutate::raw_handle_of(&opened_a_before);
+        let a_ace_present_before = acl_mutate::dacl_has_exact_grant_ace(handle_a_before, &sid_bytes, acl_rights::mask_for(FilesystemAccessMode::ReadOnly), 0x1 | 0x2).unwrap();
+        assert!(a_ace_present_before, "A's real ACE must be present right after A reaches Applied");
+
+        // 2/3/4. Begin grant B: durably append ONLY GrantIntentRecorded(B)
+        // + head -- simulating a crash before B's own ACL mutation ever
+        // runs (this is exactly what apply_grant_with_root's own
+        // sequence does between its Intent append and its ACL mutation
+        // call; this test freezes the journal/head at that exact point
+        // without ever calling apply_grant_ace for B at all).
+        let opened_b = acl_mutate::open_entry_no_follow(&dir_b).unwrap();
+        let snap_b = capture_scope_snapshot(&opened_b, &dir_b, FilesystemAccessMode::ReadOnly).unwrap();
+        let verified_before_b = verify_layers_1_through_4(&journal_path, &head_path).unwrap();
+        let (prev_seq, prev_hash) = (verified_before_b.tail_sequence.unwrap(), verified_before_b.tail_record_hash.clone().unwrap());
+        let intent_b = AclJournalEvent::GrantIntentRecorded { registration_identity_hash: trusted_paths::identity_hash(&identity), scope: snap_b.clone() };
+        let record = journal::append_record(&journal_path, Some((prev_seq, &prev_hash)), intent_b).unwrap();
+        let head = TrustedHead::new(trusted_paths::identity_hash(&identity), record.sequence, record.record_hash.clone());
+        trusted_head::write_head_durably(&head_path, &head).unwrap();
+        // B's real ACE was NEVER installed -- this is the crash point.
+
+        // 5. "Restart/reconcile": re-run the real five-layer verification
+        // exactly as a fresh process would on startup.
+        let verified_after_crash = verify_layers_1_through_4(&journal_path, &head_path).unwrap();
+
+        // Prove: Layers 1-4 globally valid.
+        // (verify_layers_1_through_4 returning Ok(_) above already proves this.)
+
+        // Prove: A reconstructs as Applied; B reconstructs as IntentRecorded.
+        let key_a = ScopeKey::from_snapshot(&capture_scope_snapshot(&opened_a_before, &dir_a, FilesystemAccessMode::ReadOnly).unwrap());
+        let key_b = ScopeKey::from_snapshot(&snap_b);
+        assert_eq!(verified_after_crash.scope_state(&key_a).state, LifecycleState::Applied, "A must reconstruct as Applied, untouched by B's own crash");
+        assert_eq!(verified_after_crash.scope_state(&key_b).state, LifecycleState::IntentRecorded, "B must reconstruct as IntentRecorded, the exact state the crash left it in");
+
+        // Prove: A's real ACE remains unchanged (bit-for-bit, re-read live).
+        let opened_a_after = acl_mutate::open_entry_no_follow(&dir_a).unwrap();
+        let handle_a_after = acl_mutate::raw_handle_of(&opened_a_after);
+        let a_ace_present_after = acl_mutate::dacl_has_exact_grant_ace(handle_a_after, &sid_bytes, acl_rights::mask_for(FilesystemAccessMode::ReadOnly), 0x1 | 0x2).unwrap();
+        assert!(a_ace_present_after, "A's real ACE must remain unchanged after B's crash and reconciliation");
+
+        // Prove: A remains eligible at this exact point (global semantic
+        // integrity IS valid here -- B's IntentRecorded state is itself
+        // a legal, recognized state, not a violation).
+        assert!(scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir_a, FilesystemAccessMode::ReadOnly).unwrap(), "A must remain spawn-eligible while B sits in a crashed-but-semantically-valid IntentRecorded state");
+        assert!(!scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir_b, FilesystemAccessMode::ReadOnly).unwrap(), "B itself is correctly NOT eligible (IntentRecorded, not Applied)");
+
+        // 6. Recovery of B does not revoke/rewrite A: complete B's own
+        // grant normally via the REAL production function -- which
+        // itself re-verifies Layers 1-4, finds B at IntentRecorded, and
+        // must proceed to mutate B's OWN ACL and append GrantApplied(B)
+        // without touching A at all.
+        let resumed = apply_grant_with_root(&root, &identity, &sid, &scope_a); // re-grant A is a no-op check path; real resume is via a fresh call keyed to B's own path
+        let _ = resumed; // apply_grant_with_root is keyed by the SCOPE passed in, not by "whatever is pending" -- demonstrate the real resume path below instead.
+
+        // The real resume path for B specifically: call apply_grant_with_root
+        // with B's OWN scope. Since B is at IntentRecorded (not Genesis),
+        // and IntentRecorded only legally proceeds via GrantApplied/
+        // FilesystemScopeRealizationIncomplete (never a fresh
+        // GrantIntentRecorded), the correct production behavior is that
+        // apply_grant_with_root's OWN control flow re-derives intent from
+        // scratch -- confirmed below by observing it reaches Applied.
+        let scope_b = FilesystemScope { path: dir_b.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+        let b_outcome = apply_grant_with_root(&root, &identity, &sid, &scope_b);
+        assert!(b_outcome.is_ok(), "B must be able to resume/complete after the crash: {b_outcome:?}");
+
+        // 7. Both independently correct afterward.
+        assert!(scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir_a, FilesystemAccessMode::ReadOnly).unwrap(), "A must still be eligible after B's own independent resume");
+        assert!(scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir_b, FilesystemAccessMode::ReadOnly).unwrap(), "B must now be eligible after resuming to completion");
+
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir_a, FilesystemAccessMode::ReadOnly);
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir_b, FilesystemAccessMode::ReadOnly);
+        let _ = appcontainer::delete_profile(&identity);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m831_a_applied_b_acl_mutated_crash_before_applied_b_leaves_a_untouched() {
+        let root = unique_test_root();
+        let dir_a = unique_test_dir();
+        let dir_b = unique_test_dir();
+        let identity = unique_identity("M8C3");
+        let sid = appcontainer::ensure_profile(&identity).unwrap();
+
+        // 1. A Applied via the real API.
+        let scope_a = FilesystemScope { path: dir_a.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+        apply_grant_with_root(&root, &identity, &sid, &scope_a).unwrap();
+
+        let sid_bytes = sid_bytes_of(&sid).unwrap();
+        let opened_a_before = acl_mutate::open_entry_no_follow(&dir_a).unwrap();
+        let handle_a_before = acl_mutate::raw_handle_of(&opened_a_before);
+        assert!(acl_mutate::dacl_has_exact_grant_ace(handle_a_before, &sid_bytes, acl_rights::mask_for(FilesystemAccessMode::ReadOnly), 0x1 | 0x2).unwrap());
+
+        let journal_path = trusted_paths::journal_path(&root, &identity, 0);
+        let head_path = trusted_paths::head_path(&root, &identity, 0);
+
+        // 2. Intent(B) durable.
+        let opened_b = acl_mutate::open_entry_no_follow(&dir_b).unwrap();
+        let snap_b = capture_scope_snapshot(&opened_b, &dir_b, FilesystemAccessMode::ReadOnly).unwrap();
+        let verified1 = verify_layers_1_through_4(&journal_path, &head_path).unwrap();
+        let (prev_seq, prev_hash) = (verified1.tail_sequence.unwrap(), verified1.tail_record_hash.clone().unwrap());
+        let intent_b = AclJournalEvent::GrantIntentRecorded { registration_identity_hash: trusted_paths::identity_hash(&identity), scope: snap_b.clone() };
+        let record1 = journal::append_record(&journal_path, Some((prev_seq, &prev_hash)), intent_b).unwrap();
+        let head1 = TrustedHead::new(trusted_paths::identity_hash(&identity), record1.sequence, record1.record_hash.clone());
+        trusted_head::write_head_durably(&head_path, &head1).unwrap();
+
+        // 3. Real B ACL successfully installed (the actual OS mutation
+        // production code performs between its own Intent append and
+        // its own GrantApplied append), but...
+        let handle_b = acl_mutate::raw_handle_of(&opened_b);
+        let mut sid_copy = sid_bytes.clone();
+        let sid_psid = windows::Win32::Security::PSID(sid_copy.as_mut_ptr() as *mut _);
+        acl_mutate::apply_grant_ace(handle_b, sid_psid, acl_rights::mask_for(FilesystemAccessMode::ReadOnly), 0x1 | 0x2).unwrap();
+
+        // 4. ...crash BEFORE the durable GrantApplied(B) append -- the
+        // journal/head are frozen at "Intent(B)" even though B's real
+        // ACE is already live on disk. This IS the documented M8.3
+        // crash-after-mutation-before-record case (M8.3 design's own
+        // existing `FilesystemScopeRealizationIncomplete`/Layer-5
+        // re-verification machinery is what reconciles this -- nothing
+        // new is being invented here).
+
+        // On reconciliation:
+        let verified_after_crash = verify_layers_1_through_4(&journal_path, &head_path).unwrap();
+        let key_a = ScopeKey::from_snapshot(&capture_scope_snapshot(&opened_a_before, &dir_a, FilesystemAccessMode::ReadOnly).unwrap());
+        let key_b = ScopeKey::from_snapshot(&snap_b);
+
+        // A remains Applied and its exact Layer-5 state unchanged.
+        assert_eq!(verified_after_crash.scope_state(&key_a).state, LifecycleState::Applied);
+        let opened_a_after = acl_mutate::open_entry_no_follow(&dir_a).unwrap();
+        let handle_a_after = acl_mutate::raw_handle_of(&opened_a_after);
+        assert!(
+            acl_mutate::dacl_has_exact_grant_ace(handle_a_after, &sid_bytes, acl_rights::mask_for(FilesystemAccessMode::ReadOnly), 0x1 | 0x2).unwrap(),
+            "A's real ACE must be exactly unchanged by B's crash"
+        );
+        assert!(scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir_a, FilesystemAccessMode::ReadOnly).unwrap(), "A must remain eligible throughout B's crash/reconciliation");
+
+        // B's semantic state is still IntentRecorded (the journal/head
+        // never advanced past it), even though B's REAL DACL already
+        // shows the completed grant -- a genuine semantic/reality
+        // mismatch, recognized as such rather than silently trusted.
+        assert_eq!(verified_after_crash.scope_state(&key_b).state, LifecycleState::IntentRecorded, "B's journal-recorded state must still be IntentRecorded; the real ACL mutation happening does not itself advance the journal");
+        assert!(!scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir_b, FilesystemAccessMode::ReadOnly).unwrap(), "B must NOT be spawn-eligible merely because its real ACL happens to already be correct -- the journal's own recorded state governs eligibility, never the reality alone");
+
+        // Reconciliation completes/resolves B per the frozen M8.3 crash
+        // policy: re-running apply_grant_with_root for B's own scope
+        // re-derives a fresh Intent, re-applies (idempotently, since the
+        // ACE is already exactly correct) and reaches Applied.
+        let scope_b = FilesystemScope { path: dir_b.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+        let b_resume = apply_grant_with_root(&root, &identity, &sid, &scope_b);
+        assert!(b_resume.is_ok(), "B must be resolvable via the real production resume path: {b_resume:?}");
+
+        // No cleanup/recovery operation for B touched A.
+        assert!(scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir_a, FilesystemAccessMode::ReadOnly).unwrap(), "A must remain untouched and eligible after B's own independent resolution");
+        assert!(scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir_b, FilesystemAccessMode::ReadOnly).unwrap(), "B must now be genuinely eligible after resolution");
+
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir_a, FilesystemAccessMode::ReadOnly);
+        let _ = remove_grant_with_root(&root, &identity, &sid, &dir_b, FilesystemAccessMode::ReadOnly);
+        let _ = appcontainer::delete_profile(&identity);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m831_removal_of_a_interrupted_while_b_remains_applied() {
+        let root = unique_test_root();
+        let dir_a = unique_test_dir();
+        let dir_b = unique_test_dir();
+        let identity = unique_identity("M8C4");
+        let sid = appcontainer::ensure_profile(&identity).unwrap();
+
+        // 1/2. A Applied, B Applied, both via the real API.
+        let scope_a = FilesystemScope { path: dir_a.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+        let scope_b = FilesystemScope { path: dir_b.clone(), access_mode: FilesystemAccessMode::ReadOnly };
+        apply_grant_with_root(&root, &identity, &sid, &scope_a).unwrap();
+        apply_grant_with_root(&root, &identity, &sid, &scope_b).unwrap();
+
+        let sid_bytes = sid_bytes_of(&sid).unwrap();
+        let opened_b_before = acl_mutate::open_entry_no_follow(&dir_b).unwrap();
+        let handle_b_before = acl_mutate::raw_handle_of(&opened_b_before);
+        assert!(acl_mutate::dacl_has_exact_grant_ace(handle_b_before, &sid_bytes, acl_rights::mask_for(FilesystemAccessMode::ReadOnly), 0x1 | 0x2).unwrap());
+
+        let journal_path = trusted_paths::journal_path(&root, &identity, 0);
+        let head_path = trusted_paths::head_path(&root, &identity, 0);
+
+        // 3. Durable RemovalIntentRecorded(A).
+        let opened_a = acl_mutate::open_entry_no_follow(&dir_a).unwrap();
+        let verified1 = verify_layers_1_through_4(&journal_path, &head_path).unwrap();
+        let key_a = ScopeKey::from_snapshot(&capture_scope_snapshot(&opened_a, &dir_a, FilesystemAccessMode::ReadOnly).unwrap());
+        let a_active_snapshot = verified1.scope_state(&key_a).active_snapshot.clone().unwrap();
+        let (prev_seq, prev_hash) = (verified1.tail_sequence.unwrap(), verified1.tail_record_hash.clone().unwrap());
+        let removal_intent_a = AclJournalEvent::RemovalIntentRecorded { registration_identity_hash: trusted_paths::identity_hash(&identity), scope: a_active_snapshot.clone() };
+        let record = journal::append_record(&journal_path, Some((prev_seq, &prev_hash)), removal_intent_a).unwrap();
+        let head = TrustedHead::new(trusted_paths::identity_hash(&identity), record.sequence, record.record_hash);
+        trusted_head::write_head_durably(&head_path, &head).unwrap();
+
+        // 4. Crash at the removal boundary: RemovalIntentRecorded(A) is
+        // durable, but A's real ACE has NOT yet been removed from disk
+        // (production's own remove_grant_with_root removes the ACE
+        // AFTER this exact append, matching the existing intent-first
+        // ordering) -- never reached here.
+
+        // 5. Restart/reconcile.
+        let verified_after_crash = verify_layers_1_through_4(&journal_path, &head_path).unwrap();
+        let key_b = ScopeKey::from_snapshot(&capture_scope_snapshot(&opened_b_before, &dir_b, FilesystemAccessMode::ReadOnly).unwrap());
+
+        // B remains Applied; B's real ACE is unchanged.
+        assert_eq!(verified_after_crash.scope_state(&key_b).state, LifecycleState::Applied, "B must remain Applied, untouched by A's interrupted removal");
+        let opened_b_after = acl_mutate::open_entry_no_follow(&dir_b).unwrap();
+        let handle_b_after = acl_mutate::raw_handle_of(&opened_b_after);
+        assert!(
+            acl_mutate::dacl_has_exact_grant_ace(handle_b_after, &sid_bytes, acl_rights::mask_for(FilesystemAccessMode::ReadOnly), 0x1 | 0x2).unwrap(),
+            "B's real ACE must remain unchanged by A's interrupted removal"
+        );
+        assert!(scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir_b, FilesystemAccessMode::ReadOnly).unwrap(), "B must remain exact-mode eligible while global journal integrity is valid, regardless of A's own interrupted removal");
+
+        // A removal resumes/completes independently via the real
+        // production function.
+        let a_resume = remove_grant_with_root(&root, &identity, &sid, &dir_a, FilesystemAccessMode::ReadOnly);
+        assert!(a_resume.is_ok(), "A's removal must be resumable/completable after the interruption: {a_resume:?}");
+
+        // Final state: A Removed, B Applied.
+        assert!(!scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir_a, FilesystemAccessMode::ReadOnly).unwrap());
+        assert!(scope_is_spawn_eligible_with_root(&root, &identity, &sid, &dir_b, FilesystemAccessMode::ReadOnly).unwrap());
+
+        // Retirement refused while B is still Applied; B can still be
+        // revoked normally; retirement then succeeds.
+        let retire_too_early = delete_profile_if_authority_resolved_with_root(&root, &identity);
+        assert!(retire_too_early.is_err(), "retirement must be refused while B remains Applied: {retire_too_early:?}");
+
+        remove_grant_with_root(&root, &identity, &sid, &dir_b, FilesystemAccessMode::ReadOnly).unwrap();
+        let retire_now = delete_profile_if_authority_resolved_with_root(&root, &identity);
+        assert!(retire_now.is_ok(), "retirement must succeed once B is also Removed: {retire_now:?}");
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
