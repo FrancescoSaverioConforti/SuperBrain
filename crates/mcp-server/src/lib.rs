@@ -21,6 +21,19 @@
 //! construct — never derived from any field inside the MCP request payload
 //! itself (same anti-self-assertion principle `brain-api`'s own module
 //! docs already state for `originating_identity`).
+//!
+//! **Production-scope decision (Data Governance/Security/Trust audit,
+//! 2026-11-26, finding F2; formalized in the Pre-M8 Fix Wave): the
+//! current SuperBrain Trusted Baseline does not expose `mcp-server` as a
+//! production service.** This crate today is a library/transport
+//! capability plus a test/example surface ([`limited_transport`]'s own
+//! payload-limit wiring is exercised by this crate's own tests and by
+//! `examples/serve_stdio.rs`, never by a shipped `[[bin]]` target — there
+//! is none in this crate's `Cargo.toml`). `limited_transport` must be
+//! wired by a real launcher binary and re-reviewed before `mcp-server`
+//! becomes a production trust boundary; until that launcher exists, do
+//! not treat this crate's payload limit as "enforced in production," and
+//! do not add one without updating this note.
 
 mod error;
 mod handler;

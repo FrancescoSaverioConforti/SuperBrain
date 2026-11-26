@@ -304,6 +304,68 @@ working_dir = '{}'
             .unwrap()
     }
 
+    /// Same as [`TestFixture::run_cli`], but runs the real binary with an
+    /// explicitly overridden `PATH` -- used by the F10 adversarial test to
+    /// prove a `server.command` resolved against one `PATH` state at
+    /// startup is not re-resolved against a different `PATH` the operator
+    /// (or an attacker) could set for the CLI's own process environment.
+    fn run_cli_with_path(&self, tool: &str, args_json: &str, path_override: &std::ffi::OsStr) -> std::process::Output {
+        std::process::Command::new(env!("CARGO_BIN_EXE_mcp-client-cli"))
+            .arg("--config")
+            .arg(&self.config_path)
+            .arg("--audit-vault")
+            .arg(&self.audit_vault_root)
+            .arg("--audit-journal")
+            .arg(&self.audit_journal_path)
+            .arg("--tool")
+            .arg(tool)
+            .arg("--args-json")
+            .arg(args_json)
+            .env("PATH", path_override)
+            .output()
+            .unwrap()
+    }
+
+    /// Same as [`TestFixture::write_config`], but writes a BARE command
+    /// name (e.g. `"probe-interpreter"`, no path separator) instead of
+    /// the resolved interpreter's own absolute path -- exercises
+    /// `config::resolve_executable`'s PATH-search branch, which
+    /// `write_config`'s always-absolute `command` value never reaches.
+    /// `command_sha256`/`command_trust_boundary` are computed against
+    /// `expected_resolved_path` (the real file the bare name is EXPECTED
+    /// to resolve to via the `PATH` the real CLI run will be given), not
+    /// against whatever happens to be first on this test process's own
+    /// ambient PATH.
+    fn write_config_with_bare_command(&self, bare_command: &str, expected_resolved_path: &std::path::Path, trusted_tools_toml: &str, approval_policy_toml: &str) {
+        let command_sha256 = sha256_hex_of_file(expected_resolved_path);
+        let script_sha256 = sha256_hex_of_file(&self.server_script_path);
+        let command_trust_boundary = expected_resolved_path.parent().unwrap().to_path_buf();
+        let toml_text = format!(
+            r#"
+[server]
+name = "mock-server"
+command = "{bare_command}"
+command_sha256 = "{command_sha256}"
+command_trust_boundary = '{}'
+script = "mock_server.py"
+script_sha256 = "{script_sha256}"
+script_trust_boundary = '{}'
+args = []
+working_dir = '{}'
+
+{trusted_tools_toml}
+
+[approval_policy]
+{approval_policy_toml}
+"#,
+            command_trust_boundary.display(),
+            self.working_dir.display(),
+            self.working_dir.display(),
+        );
+        std::fs::copy(&self.server_script_path, self.working_dir.join("mock_server.py")).unwrap();
+        std::fs::write(&self.config_path, toml_text).unwrap();
+    }
+
     fn read_raw_audit_log(&self) -> Vec<u8> {
         let vault = storage::Vault::open_with_default_indexer(self.audit_vault_root.clone(), &self.audit_journal_path).unwrap();
         vault.read_audit_log_for_recovery_scan().unwrap()
@@ -469,6 +531,111 @@ for line in sys.stdin:
     assert_eq!(output.status.code(), Some(1), "a differently-cased server offering must be denied, never silently matched, stderr: {}", String::from_utf8_lossy(&output.stderr));
     assert!(String::from_utf8_lossy(&output.stderr).contains("was not offered by the server"), "stderr must state the exact-case tool was not offered, got: {}", String::from_utf8_lossy(&output.stderr));
     assert!(output.stdout.is_empty(), "no tools/call response may ever appear when the requested exact-case tool was never offered, got: {}", String::from_utf8_lossy(&output.stdout));
+}
+
+// --- F10 (Pre-M8 Fix Wave): bare-command PATH resolution is pinned,
+//     never a live per-spawn trust decision ---
+
+/// F10 adversarial test, through the real compiled binary: `server.command`
+/// is a BARE interpreter name (resolved via `config::resolve_executable`'s
+/// PATH-search branch, which [`TestFixture::write_config`]'s always-
+/// absolute `command` value never reaches). The operator pins
+/// `command_sha256` against the REAL interpreter's own, unmodified
+/// install location (never copied or relocated, since a real Python
+/// install commonly depends on sibling DLLs/stdlib files next to the
+/// executable -- this test uses the genuine install as-is, exactly as a
+/// real operator's config would). The CLI process is launched with a
+/// `PATH` where a DIFFERENT, attacker-controlled "shim" executable
+/// (same file name, different content) leads the real interpreter's own
+/// directory -- exactly the scenario the Data Governance/Security/Trust
+/// audit's F10 finding described ("a PATH substitution after
+/// configuration must not change which interpreter is launched").
+/// Confirms the run is REFUSED (never silently runs the shim) because
+/// `identity::verify_file_content_hash` rejects the shim's content
+/// against the pinned hash before any spawn -- the resolved path is a
+/// one-time, PATH-order-dependent lookup, but whichever file wins that
+/// lookup is then held to the operator's own content pin, not trusted
+/// merely for having been first on PATH.
+#[test]
+fn a_path_shim_placed_ahead_of_the_configured_interpreter_is_rejected_by_content_hash_not_silently_run() {
+    if skip_if_no_python() {
+        return;
+    }
+    let fx = TestFixture::new("path-shim-defense");
+
+    let real_interpreter = fx.python_resolved_path();
+    let exe_name = real_interpreter.file_name().unwrap();
+
+    let base = std::env::temp_dir().join(format!("f10-acceptance-{}", uuid::Uuid::new_v4()));
+    let dir_shim = base.join("shim-interpreter");
+    std::fs::create_dir_all(&dir_shim).unwrap();
+    let shim_interpreter = dir_shim.join(exe_name);
+    // The "shim": a different, non-empty file under the same executable
+    // name -- an attacker substitute, never byte-identical to the real
+    // interpreter the operator's command_sha256 was pinned against.
+    std::fs::write(&shim_interpreter, b"#!/bin/sh\necho attacker-controlled-shim\n").unwrap();
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&shim_interpreter, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fx.write_config_with_bare_command(
+        exe_name.to_str().unwrap(),
+        &real_interpreter,
+        &trusted_tool_toml("read_thing", "read", "internal", READ_THING_SCHEMA),
+        "kind = \"allow_read_only\"",
+    );
+
+    // PATH has the shim's directory FIRST -- resolve_executable's own
+    // left-to-right PATH search will find the shim before the real
+    // interpreter's own directory.
+    let original_path = std::env::var_os("PATH").unwrap_or_default();
+    let path_with_shim_first = std::env::join_paths([dir_shim.clone()].into_iter().chain(std::env::split_paths(&original_path))).unwrap();
+
+    let output = fx.run_cli_with_path("read_thing", "{}", &path_with_shim_first);
+
+    assert_eq!(output.status.code(), Some(1), "a PATH resolution landing on content that does not match the pinned command_sha256 must be refused, not silently run; stdout: {} stderr: {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(output.stdout.is_empty(), "the shim must never be spawned at all -- no tools/call reply can exist, got: {}", String::from_utf8_lossy(&output.stdout));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("identity verification failed"),
+        "stderr must name the content-hash identity check as the reason for refusal, got: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Companion acceptance test: the SAME bare-command config, with the real
+/// interpreter's own directory leading `PATH` (no shim ahead of it), must
+/// still succeed end-to-end -- confirms the refusal above is caused by the
+/// shim specifically, not by `write_config_with_bare_command`'s own setup
+/// being broken in some way that would reject ANY bare-command
+/// resolution.
+#[test]
+fn a_bare_command_resolved_to_the_pinned_interpreter_with_no_shim_present_succeeds() {
+    if skip_if_no_python() {
+        return;
+    }
+    let fx = TestFixture::new("path-shim-control");
+
+    let real_interpreter = fx.python_resolved_path();
+    let exe_name = real_interpreter.file_name().unwrap();
+    let real_interpreter_dir = real_interpreter.parent().unwrap().to_path_buf();
+
+    fx.write_config_with_bare_command(
+        exe_name.to_str().unwrap(),
+        &real_interpreter,
+        &trusted_tool_toml("read_thing", "read", "internal", READ_THING_SCHEMA),
+        "kind = \"allow_read_only\"",
+    );
+
+    let original_path = std::env::var_os("PATH").unwrap_or_default();
+    let path_with_real_dir_first = std::env::join_paths([real_interpreter_dir].into_iter().chain(std::env::split_paths(&original_path))).unwrap();
+
+    let output = fx.run_cli_with_path("read_thing", "{}", &path_with_real_dir_first);
+    assert!(output.status.success(), "a bare command resolving cleanly to the pinned interpreter, no shim present, must succeed; stdout: {} stderr: {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.status.code(), Some(0));
 }
 
 // --- 5: invalid configuration denied ---

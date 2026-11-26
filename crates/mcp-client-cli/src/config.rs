@@ -597,6 +597,92 @@ kind = "deny"
         assert!(result.is_ok(), "cargo must resolve via PATH search in a cargo-test environment, got {result:?}");
     }
 
+    /// F10 (Pre-M8 Fix Wave) adversarial test, at the `resolve_executable`
+    /// unit level: once a bare command name has been resolved to a
+    /// canonical path, that `PathBuf` is an ordinary, independent value --
+    /// nothing in this module or its caller re-reads PATH to reinterpret
+    /// it. Writes two fake "interpreter" executables into two separate
+    /// directories (A, shim) under the OS temp root, resolves the bare
+    /// name with A first on PATH, then re-points `PATH` so the shim comes
+    /// first, and confirms the ALREADY-RESOLVED `PathBuf` from the first
+    /// call still points at A's real file -- proving the value `main.rs`
+    /// carries forward (`resolved_command`) is a pinned path, not a
+    /// re-resolved name, by construction (a `PathBuf` has no mechanism to
+    /// "re-look-up" itself; this test exists to make that property
+    /// explicit and regression-guarded rather than merely implied by the
+    /// type).
+    #[test]
+    fn resolving_a_bare_command_name_pins_the_result_against_a_later_path_change() {
+        let original_path = std::env::var_os("PATH").unwrap_or_default();
+
+        let base = std::env::temp_dir().join(format!("f10-pin-test-{}", uuid::Uuid::new_v4()));
+        let dir_a = base.join("real-interpreter");
+        let dir_shim = base.join("shim-interpreter");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_shim).unwrap();
+
+        #[cfg(windows)]
+        let exe_name = "probe-interpreter.exe";
+        #[cfg(not(windows))]
+        let exe_name = "probe-interpreter";
+
+        let real_exe = dir_a.join(exe_name);
+        let shim_exe = dir_shim.join(exe_name);
+        std::fs::write(&real_exe, b"real").unwrap();
+        std::fs::write(&shim_exe, b"shim").unwrap();
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&real_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&shim_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // PATH has dir_a first -- the bare name must resolve to the REAL
+        // interpreter.
+        let path_with_a_first = std::env::join_paths([dir_a.clone(), dir_shim.clone()].into_iter().chain(std::env::split_paths(&original_path))).unwrap();
+        // SAFETY: this test does not run concurrently with any other test
+        // that reads/writes the process-wide PATH variable (mcp-client-cli's
+        // own test suite has no other PATH-mutating test); restored in a
+        // guard below regardless of panic.
+        unsafe {
+            std::env::set_var("PATH", &path_with_a_first);
+        }
+        struct RestorePath(std::ffi::OsString);
+        impl Drop for RestorePath {
+            fn drop(&mut self) {
+                unsafe {
+                    std::env::set_var("PATH", &self.0);
+                }
+            }
+        }
+        let _restore = RestorePath(original_path.clone());
+
+        let resolved = resolve_executable("probe-interpreter").expect("the bare name must resolve while dir_a leads PATH");
+        assert_eq!(std::fs::read(&resolved).unwrap(), b"real", "must resolve to the real interpreter when it leads PATH");
+
+        // Now swap PATH so the shim leads instead -- simulating an
+        // attacker (or an unrelated later process/script) mutating PATH
+        // after this resolution already happened.
+        let path_with_shim_first = std::env::join_paths([dir_shim.clone(), dir_a.clone()].into_iter().chain(std::env::split_paths(&original_path))).unwrap();
+        unsafe {
+            std::env::set_var("PATH", &path_with_shim_first);
+        }
+
+        // The VALUE already resolved above is unaffected: it is a
+        // PathBuf, not a name that gets re-looked-up.
+        assert_eq!(std::fs::read(&resolved).unwrap(), b"real", "an already-resolved PathBuf must still point at the real interpreter after PATH changes underneath it");
+
+        // A fresh resolution AFTER the swap, by contrast, legitimately
+        // picks up the shim -- this is expected and correct: the pin
+        // property is about not RE-resolving an already-resolved value
+        // mid-run, never about making a brand-new resolution immune to
+        // the PATH it is explicitly asked to search.
+        let resolved_after_swap = resolve_executable("probe-interpreter").expect("the bare name must still resolve while the shim leads PATH");
+        assert_eq!(std::fs::read(&resolved_after_swap).unwrap(), b"shim", "sanity: a NEW resolution after the swap must see the shim, confirming the swap itself took effect");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn classification_and_sensitivity_config_convert_to_the_real_mcp_client_types_without_loss() {
         for (c, expected) in [

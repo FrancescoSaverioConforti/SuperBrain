@@ -751,6 +751,35 @@ mod tests {
         }
     }
 
+    /// F9 (Pre-M8 Fix Wave) regression guard for this module's own
+    /// invariant: "an ACL inspection function never modifies ACLs." The
+    /// only ACL-MUTATING calls in this file are the `icacls /grant:r`/
+    /// `/inheritance:r`/`/reset` invocations inside `make_clean_test_dir`/
+    /// `icacls_grant`/`CleanupGuard::drop` above -- test fixtures that
+    /// build and tear down synthetic ACL states for the inspection logic
+    /// to inspect, never part of `verify_trusted_location`'s own call
+    /// graph. This test re-reads this file's own source and asserts no
+    /// ACTUAL invocation (`Command::new("icacls"...` or a bare
+    /// `std::process::Command` construction) appears strictly BEFORE the
+    /// `mod tests {` boundary -- never a bare textual mention of the word
+    /// "icacls" (which this module's own doc comments legitimately use,
+    /// e.g. documenting how `DELETE_OR_RETARGET_MASK` was empirically
+    /// derived) -- so a future edit that moves a real `icacls`/
+    /// `Command::new` CALL into production code fails this test rather
+    /// than silently reintroducing the scope-creep the Data Governance/
+    /// Security/Trust audit (2026-11-26, finding F9) flagged.
+    #[test]
+    fn production_code_never_invokes_icacls_or_spawns_a_process() {
+        let source = include_str!("windows_acl.rs");
+        let tests_mod_start = source.find("\nmod tests {").expect("this file must contain its own `mod tests {` block");
+        let production_code = &source[..tests_mod_start];
+        assert!(!production_code.contains(r#"Command::new("icacls")"#), "found an actual `icacls` invocation in production code (before `mod tests {{`) -- ACL inspection must never shell out to an ACL-mutating tool");
+        assert!(
+            !production_code.contains("process::Command::new") && !production_code.contains("Command::new("),
+            "found a process-spawning call in production code (before `mod tests {{`) -- this module inspects ACLs via Win32 APIs only, never by spawning a subprocess"
+        );
+    }
+
     #[test]
     fn a_hard_link_at_the_target_file_path_is_still_rejected_by_the_existing_content_hash_layer() {
         // Regression guard: this ACL layer runs AFTER
