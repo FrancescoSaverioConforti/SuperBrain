@@ -37,7 +37,12 @@ mod platform;
 mod windows;
 
 pub use error::SandboxError;
-pub use platform::spawn_sandboxed;
+pub use platform::{filesystem_scope_is_spawn_eligible, grant_filesystem_scope, reactivate_retired_identity, retire_registration, revoke_filesystem_scope, spawn_sandboxed};
+
+#[cfg(windows)]
+pub use windows::acl_lifecycle::ApplyOutcome;
+#[cfg(windows)]
+pub use windows::journal::{ExcludedDescendant, ExclusionReason};
 
 use std::path::PathBuf;
 
@@ -45,7 +50,7 @@ use std::path::PathBuf;
 /// writes. Never derived automatically from `ToolClassification` or any
 /// other MCP-level concept — this crate has no such concept — the
 /// composition layer decides this explicitly for each grant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FilesystemAccessMode {
     ReadOnly,
     ReadWrite,

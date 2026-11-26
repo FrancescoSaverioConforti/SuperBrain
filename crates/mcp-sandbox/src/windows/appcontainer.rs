@@ -32,6 +32,18 @@ impl AppContainerSid {
         self.0
     }
 
+    /// Test-only: wraps an already-derived `PSID` (e.g. from
+    /// `DeriveAppContainerSidFromAppContainerName` called directly by a
+    /// test) without going through `ensure_profile`'s own create-or-
+    /// derive logic — used specifically to prove that SID derivation
+    /// alone is NOT proof of profile existence (a test needs a `PSID`
+    /// for a name whose profile was never created via `ensure_profile`,
+    /// which this constructor allows without itself creating one).
+    #[cfg(test)]
+    pub(crate) fn from_raw_for_test(sid: PSID) -> Self {
+        Self(sid)
+    }
+
     /// The SID's own string form (`S-1-15-2-...`), needed by
     /// `GetAppContainerFolderPath` (which takes a SID *string*, not a
     /// `PSID`, unlike every other API this module calls).
