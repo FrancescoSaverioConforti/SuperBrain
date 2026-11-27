@@ -37,7 +37,10 @@ mod platform;
 mod windows;
 
 pub use error::SandboxError;
-pub use platform::{filesystem_scope_is_spawn_eligible, filesystem_scopes_are_spawn_eligible, grant_filesystem_scope, reactivate_retired_identity, retire_registration, revoke_filesystem_scope, spawn_sandboxed};
+pub use platform::{
+    TrustedInvocationSpec, TrustedInvocationSpecBuilder, filesystem_scope_is_spawn_eligible, filesystem_scopes_are_spawn_eligible, grant_filesystem_scope, reactivate_retired_identity, retire_registration,
+    revoke_filesystem_scope, spawn_sandboxed, spawn_trusted,
+};
 
 #[cfg(windows)]
 pub use windows::acl_lifecycle::ApplyOutcome;

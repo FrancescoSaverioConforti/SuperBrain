@@ -129,6 +129,104 @@ pub fn spawn_sandboxed_with_stdio(request: &SandboxRequest) -> Result<SandboxedC
     spawn_sandboxed_internal(request, true)
 }
 
+/// M8.4r5c §13: the one trusted, spec-driven spawn entry point. Unlike
+/// [`spawn_sandboxed`]/[`spawn_sandboxed_with_stdio`] (which trust
+/// every field of a caller-provided [`SandboxRequest`] at face value —
+/// correct for M8.2's own scope, where the composition layer is
+/// responsible for prior verification), this function performs the
+/// full trusted-input sequence itself, in order, before any OS side
+/// effect:
+///
+/// 1-9. [`crate::windows::trusted_execution::TrustedInvocationSpec::revalidate`] —
+///    re-verifies executable identity/hash/single-link, EVERY search-
+///    surface authority root (application directory, cwd, script
+///    search directory, runtime roots — all collapsed into the spec's
+///    own deduplicated `authority_roots`), containment of the
+///    executable within its bound application root, cwd containment
+///    within its bound authority, script identity+containment,
+///    environment policy, and the ReadWrite/search-surface overlap
+///    rule — all fresh, never trusting values captured at
+///    spec-construction time.
+///
+///    **No parent-side `SetDllDirectory` call substitutes for any of
+///    this** — M8.4r5/r5c's own empirical findings established that
+///    primitive does not propagate to a real AppContainer child and is
+///    not part of this crate's child-security argument; confinement
+///    (never granting ReadWrite anywhere an implicit search mechanism
+///    looks) is the real control, enforced by the authority-root model
+///    above, not by loader manipulation.
+/// 2. For EVERY distinct authority root the spec requires
+///    ([`crate::windows::trusted_execution::TrustedInvocationSpec::required_readonly_authorities`])
+///    plus every declared `ReadWrite`
+///    [`crate::windows::trusted_execution::BoundFilesystemScope`]:
+///    M8.3.1's own [`crate::windows::acl_lifecycle::scopes_are_spawn_eligible`]
+///    all-of check, with each scope's own bound `(path, access_mode)`
+///    pair taken directly from the spec — never reconstructed
+///    separately at this call site, closing exactly the "verify scope
+///    X, spawn with scope Y" gap M8.3's own design report warned
+///    against. One ineligible root makes the WHOLE invocation
+///    ineligible, never a partial/best-effort spawn. No authority is
+///    ever dynamically discovered here — only what the spec itself
+///    already bound at `build()` time.
+/// 3. Only if all of the above succeed: construct a [`SandboxRequest`]
+///    from the spec's own already-pinned fields and delegate to the
+///    existing, unmodified `spawn_sandboxed_internal`.
+///
+/// No caller of this function can supply a raw path/argv/env string
+/// that bypasses the checks above — the only way to reach this
+/// function with a populated spec is through
+/// `TrustedInvocationSpecBuilder::build`, which itself performs the
+/// equivalent pin/verification at construction time.
+pub fn spawn_trusted(spec: &crate::windows::trusted_execution::TrustedInvocationSpec, app_container_sid_identity: &str) -> Result<SandboxedChild, SandboxError> {
+    spec.revalidate()?;
+
+    // M8.4r5c §2/§14: EVERY distinct ReadOnly search-surface authority
+    // (application directory, cwd authority, script search root, every
+    // runtime root -- deduplicated by stable identity at build() time)
+    // PLUS every declared ReadWrite filesystem scope must pass M8.3.1's
+    // all-of eligibility check together.
+    let mut requested: Vec<(&std::path::Path, crate::FilesystemAccessMode)> = spec.required_readonly_authorities().map(|p| (p, crate::FilesystemAccessMode::ReadOnly)).collect();
+    requested.extend(spec.filesystem_scopes().iter().filter(|s| s.access_mode == crate::FilesystemAccessMode::ReadWrite).map(|s| (s.path.as_path(), s.access_mode)));
+
+    if !requested.is_empty() {
+        let sid = crate::windows::appcontainer::ensure_profile(app_container_sid_identity)?;
+        let eligible = crate::windows::acl_lifecycle::scopes_are_spawn_eligible(spec.registration_identity(), &sid, &requested)?;
+        if !eligible {
+            return Err(SandboxError::TrustedExecutionAuthorityDenied { reason: "not every required search-surface authority root and declared ReadWrite scope is currently spawn-eligible under its own exact bound access mode".to_string() });
+        }
+    }
+
+    // The script, when present, is passed through SandboxRequest's own
+    // `executable.script` field (so spawn_sandboxed_internal's own
+    // existing M8.2 hard-link/reparse verification of the script path
+    // still runs as independent defense in depth, on top of -- never
+    // instead of -- the pinning TrustedInvocationSpecBuilder::build/
+    // revalidate already performed) AND explicitly prepended to argv:
+    // `build_command_line` (spawn_sandboxed_internal's own, unmodified
+    // logic) only ever uses `request.args` for the actual command
+    // line -- it does NOT automatically include `executable.script` --
+    // so the script's own pinned path must be argv[0] for the
+    // interpreter to actually receive and run it.
+    let mut args: Vec<String> = Vec::new();
+    if let Some(script) = spec.script() {
+        args.push(script.canonical_path().display().to_string());
+    }
+    args.extend(spec.argv().iter().cloned());
+
+    let request = SandboxRequest {
+        identity: spec.registration_identity().to_string(),
+        executable: crate::TrustedExecutable { command: spec.executable().canonical_path().to_path_buf(), script: spec.script().map(|s| s.canonical_path().to_path_buf()) },
+        working_directory: crate::TrustedWorkingDirectory { path: spec.working_directory().to_path_buf() },
+        filesystem_scopes: Vec::new(), // informational on SandboxRequest only; spawn_sandboxed_internal never reads this field -- M8.3.1 eligibility above is the real gate
+        network: spec.network(),
+        resource_ceilings: crate::ResourceCeilings::default(),
+        environment: spec.environment().to_vec(),
+        args,
+    };
+
+    spawn_sandboxed_internal(&request, true)
+}
+
 fn spawn_sandboxed_internal(request: &SandboxRequest, with_stdio: bool) -> Result<SandboxedChild, SandboxError> {
     // --- Network fail-closed guard: checked FIRST, before any OS
     //     object is created. Never degraded, never silent. ---
@@ -331,7 +429,7 @@ fn inheritable_stderr_duplicate() -> Result<OwnedHandle, SandboxError> {
 /// (`identity::is_contained_within`) continue to use the extended form
 /// unchanged -- only this one call site strips it, and only after
 /// verification has already produced the real, trusted path.
-fn strip_extended_prefix(path: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn strip_extended_prefix(path: &std::path::Path) -> std::path::PathBuf {
     let s = path.to_string_lossy();
     match s.strip_prefix(r"\\?\") {
         Some(stripped) => std::path::PathBuf::from(stripped),
@@ -339,14 +437,14 @@ fn strip_extended_prefix(path: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
-fn build_command_line(command: &std::path::Path, args: &[String]) -> std::ffi::OsString {
+pub(crate) fn build_command_line(command: &std::path::Path, args: &[String]) -> std::ffi::OsString {
     let mut parts: Vec<String> = Vec::with_capacity(1 + args.len());
     parts.push(quote_arg(&command.display().to_string()));
     parts.extend(args.iter().map(|a| quote_arg(a)));
     std::ffi::OsString::from(parts.join(" "))
 }
 
-fn quote_arg(arg: &str) -> String {
+pub(crate) fn quote_arg(arg: &str) -> String {
     if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
         return arg.to_string();
     }

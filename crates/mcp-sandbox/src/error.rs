@@ -52,4 +52,13 @@ pub enum SandboxError {
     /// variant above.
     #[error("sandbox I/O error: {0}")]
     Io(String),
+
+    /// M8.4r5c: a required trusted search-surface authority (cwd,
+    /// script directory, application directory, or a runtime
+    /// dependency root) failed its exact-mode M8.3.1 spawn-eligibility
+    /// check immediately before `CreateProcessW` — the authority was
+    /// missing, revoked, or bound to the wrong access mode. No process
+    /// was spawned.
+    #[error("trusted execution authority denied: {reason}")]
+    TrustedExecutionAuthorityDenied { reason: String },
 }

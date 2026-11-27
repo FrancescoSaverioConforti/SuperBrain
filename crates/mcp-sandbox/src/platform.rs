@@ -17,6 +17,40 @@ pub struct SandboxedChild {
     _private: (),
 }
 
+/// M8.4: the complete, immutable, trusted execution specification for
+/// one invocation — executable/script/runtime-roots pinned and
+/// verified, cwd/environment/filesystem-scopes/network bound together.
+/// Constructed ONLY via [`TrustedInvocationSpecBuilder`].
+#[cfg(windows)]
+pub type TrustedInvocationSpec = crate::windows::trusted_execution::TrustedInvocationSpec;
+
+#[cfg(not(windows))]
+pub struct TrustedInvocationSpec {
+    _private: (),
+}
+
+/// M8.4: the fallible builder that is the ONLY way to construct a
+/// [`TrustedInvocationSpec`] — every pin/verification/policy check
+/// happens inline during `build()`; there is no public way to assemble
+/// a populated spec from raw, unverified strings.
+#[cfg(windows)]
+pub type TrustedInvocationSpecBuilder = crate::windows::trusted_execution::TrustedInvocationSpecBuilder;
+
+#[cfg(not(windows))]
+pub struct TrustedInvocationSpecBuilder {
+    _private: (),
+}
+
+#[cfg(not(windows))]
+impl TrustedInvocationSpecBuilder {
+    pub fn new(_registration_identity: impl Into<String>, _executable_path: impl Into<std::path::PathBuf>, _executable_trust_boundary: impl Into<std::path::PathBuf>, _working_directory: impl Into<std::path::PathBuf>) -> Self {
+        Self { _private: () }
+    }
+    pub fn build(self) -> Result<TrustedInvocationSpec, SandboxError> {
+        Err(SandboxError::UnsupportedPlatform)
+    }
+}
+
 /// Spawns `request` under the current platform's sandbox enforcement
 /// backend. Refuses before any process is created if:
 /// - `request.network != NetworkScope::None` (M8 v1 Windows backend has
@@ -37,6 +71,30 @@ pub fn spawn_sandboxed(request: &SandboxRequest) -> Result<SandboxedChild, Sandb
 
 #[cfg(not(windows))]
 pub fn spawn_sandboxed(_request: &SandboxRequest) -> Result<SandboxedChild, SandboxError> {
+    Err(SandboxError::UnsupportedPlatform)
+}
+
+/// M8.4 §19: the trusted, spec-driven spawn entry point. Performs the
+/// full M8.4 sequence (revalidation, DLL-search hardening, M8.3.1
+/// all-of filesystem-scope eligibility) before delegating to the same
+/// underlying `CreateProcessW`/AppContainer/Job machinery
+/// [`spawn_sandboxed`] uses — see
+/// [`crate::windows::spawn::spawn_trusted`]'s own doc comment for the
+/// exact ordering guarantee. `app_container_sid_identity` is the
+/// registration identity whose AppContainer profile/filesystem-scope
+/// grants this spawn depends on — ordinarily equal to
+/// `spec.registration_identity()`; kept as an explicit parameter
+/// (rather than silently reading it off the spec) so a future caller
+/// cannot accidentally believe one registration's AppContainer
+/// identity is implicitly whatever the spec's own string happens to
+/// say without that being visible at the call site.
+#[cfg(windows)]
+pub fn spawn_trusted(spec: &TrustedInvocationSpec, app_container_sid_identity: &str) -> Result<SandboxedChild, SandboxError> {
+    crate::windows::spawn::spawn_trusted(spec, app_container_sid_identity)
+}
+
+#[cfg(not(windows))]
+pub fn spawn_trusted(_spec: &TrustedInvocationSpec, _app_container_sid_identity: &str) -> Result<SandboxedChild, SandboxError> {
     Err(SandboxError::UnsupportedPlatform)
 }
 

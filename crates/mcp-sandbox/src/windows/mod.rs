@@ -15,5 +15,7 @@ pub(crate) mod journal;
 pub(crate) mod lifecycle_lock;
 pub(crate) mod lifecycle_transitions;
 pub(crate) mod spawn;
+pub(crate) mod trusted_execution;
 pub(crate) mod trusted_head;
+pub(crate) mod trusted_location;
 pub(crate) mod trusted_paths;
