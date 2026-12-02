@@ -100,16 +100,14 @@ pub fn verify_file_content_hash(path: &Path, expected_hex: &str, label: &'static
 /// is interface-shape verification, never behavioral-integrity proof.
 pub const SCHEMA_HASH_SCOPE_DISCLOSURE: &str = "input_schema_sha256 verification proves only that the server's currently-advertised tool interface shape matches what the operator reviewed and pinned. It proves nothing about the server's actual runtime behavior when the tool is invoked -- a server could advertise a verbatim-matching schema while behaving arbitrarily differently inside its own tools/call handler. Schema-hash agreement is interface-shape verification, never behavioral-integrity proof.";
 
-/// Canonicalizes a discovered tool's own `input_schema` the same
-/// deterministic way `serde_json::to_string` already does (key-sorted,
-/// since `serde_json::Map` is `BTreeMap`-backed with the `preserve_order`
-/// feature not enabled anywhere in this workspace -- confirmed by this
-/// crate's own `Cargo.toml` and every other crate's, none of which
-/// enables it) and returns its SHA-256 hex digest.
-pub fn hash_discovered_schema(schema: &serde_json::Map<String, serde_json::Value>) -> String {
-    let canonical = serde_json::to_string(schema).expect("a serde_json::Map of already-deserialized JSON values cannot fail to re-serialize");
-    sha256_hex(canonical.as_bytes())
-}
+/// M8.5: moved into `mcp_client::identity::hash_discovered_schema` so
+/// the invocation boundary itself can re-verify a live schema
+/// immediately pre-dispatch, not only once at discovery time. This is
+/// now a thin delegating re-export -- never a second, independent copy
+/// of the same canonicalization/hashing algorithm -- kept for any
+/// caller still naming this module's own path.
+#[allow(unused_imports)]
+pub use mcp_client::hash_discovered_schema;
 
 #[cfg(test)]
 mod tests {

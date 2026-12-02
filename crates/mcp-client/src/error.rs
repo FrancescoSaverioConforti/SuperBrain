@@ -48,6 +48,63 @@ pub enum McpClientError {
     /// produced by anything else in this crate (connection/discovery
     /// failures use their own distinct variants above).
     PermissionDenied,
+    /// M8.5: the live, immediately-pre-dispatch `tools/list` re-fetch
+    /// found no tool matching `metadata.tool_name` on `metadata.server`
+    /// — distinct from [`McpClientError::MalformedResponse`] (the list
+    /// itself was well-formed; it simply no longer offers this tool).
+    LiveToolMissing,
+    /// M8.5: the live tool's own `input_schema` failed this crate's
+    /// pre-compilation complexity/safety gate (oversized, too deeply
+    /// nested, a `$ref` cycle, a non-canonical-local `$ref` shape, an
+    /// unsupported/non-allowlisted keyword, or an unsupported `$schema`
+    /// dialect) — rejected before ever being handed to the JSON-Schema
+    /// validator, let alone `tools/call`.
+    LiveSchemaMalformed(String),
+    /// M8.5: the live tool's `input_schema` canonicalizes and hashes
+    /// cleanly, but its hash does not match the caller-pinned
+    /// `ExternalToolMetadata::pinned_input_schema_sha256` — the exact
+    /// M6.5 schema-drift detection, now re-run immediately before every
+    /// dispatch rather than once at discovery time.
+    SchemaHashMismatch,
+    /// M8.5: the caller-supplied invocation arguments failed validation
+    /// against the live, hash-verified `input_schema` (or failed this
+    /// crate's own pre-validation size/depth/node-count ceiling on the
+    /// argument value itself). Carries a bounded, caller-facing reason
+    /// only — never the validator's raw internal error chain, and never
+    /// the argument values themselves (which may be sensitive).
+    ArgumentValidationFailed(String),
+    /// M8.5: `tools/call` returned (or this crate received) a result
+    /// that exceeds one of [`crate::limits::InvocationResultLimits`]'s
+    /// own ceilings. Never produced by silently truncating a result —
+    /// this crate either returns the whole semantic result or rejects
+    /// it outright.
+    InvocationResultTooLarge { dimension: crate::limits::ResultLimitDimension, limit: u64, observed: u64 },
+    /// M8.5: the injected [`crate::PreDispatchGate`]'s
+    /// `register_attempt` call completed (was not cancelled by the
+    /// overall deadline) and returned an error — durable registration
+    /// of this invocation attempt DEFINITELY failed. `tools/call` is
+    /// never dispatched on this path. Distinct from
+    /// [`McpClientError::DurableRegistrationUncertain`] (which covers
+    /// the case this crate cannot even tell whether registration
+    /// succeeded or failed).
+    DurableRegistrationFailed(crate::gate::GateError),
+    /// M8.5: the injected [`crate::PreDispatchGate`]'s
+    /// `register_attempt` call was still pending when the overall
+    /// invocation deadline elapsed. This crate has NO WAY to know
+    /// whether the gate would have returned `Ok` or `Err` had it been
+    /// allowed to finish — a write may succeed durably while its
+    /// acknowledgement to this caller is lost or delayed. `tools/call`
+    /// is never dispatched on this path either way: dispatch proceeds
+    /// only on a CONFIRMED `Ok` from the gate, never on an uncertain
+    /// outcome.
+    DurableRegistrationUncertain,
+    /// M8.5: the injected gate confirmed `Ok` (registration genuinely
+    /// succeeded, durably), but the overall invocation deadline had
+    /// already elapsed by the time this crate rechecked it immediately
+    /// before dispatch. `tools/call` is never sent on this path — the
+    /// durable record of an attempt exists, but no bytes reached the
+    /// external server.
+    DeadlineExpiredBeforeDispatch,
 }
 
 impl std::fmt::Display for McpClientError {
@@ -58,6 +115,14 @@ impl std::fmt::Display for McpClientError {
             Self::ConnectionFailed(reason) => write!(f, "connection failed: {reason}"),
             Self::MalformedResponse(reason) => write!(f, "malformed response from external server: {reason}"),
             Self::PermissionDenied => f.write_str("permission denied"),
+            Self::LiveToolMissing => f.write_str("the live tools/list re-fetch no longer offers this tool"),
+            Self::LiveSchemaMalformed(reason) => write!(f, "live input_schema rejected before validation: {reason}"),
+            Self::SchemaHashMismatch => f.write_str("live input_schema hash does not match the pinned hash"),
+            Self::ArgumentValidationFailed(reason) => write!(f, "invocation arguments failed validation: {reason}"),
+            Self::InvocationResultTooLarge { dimension, limit, observed } => write!(f, "invocation result exceeded {dimension:?} limit ({observed} > {limit})"),
+            Self::DurableRegistrationFailed(reason) => write!(f, "durable pre-dispatch registration failed: {reason}"),
+            Self::DurableRegistrationUncertain => f.write_str("durable pre-dispatch registration outcome is uncertain (deadline elapsed before confirmation)"),
+            Self::DeadlineExpiredBeforeDispatch => f.write_str("invocation deadline expired after durable registration but before tools/call was dispatched"),
         }
     }
 }
@@ -75,6 +140,14 @@ mod tests {
             McpClientError::ConnectionFailed("x".into()),
             McpClientError::MalformedResponse("x".into()),
             McpClientError::PermissionDenied,
+            McpClientError::LiveToolMissing,
+            McpClientError::LiveSchemaMalformed("x".into()),
+            McpClientError::SchemaHashMismatch,
+            McpClientError::ArgumentValidationFailed("x".into()),
+            McpClientError::InvocationResultTooLarge { dimension: crate::limits::ResultLimitDimension::ContentBlockCount, limit: 1, observed: 2 },
+            McpClientError::DurableRegistrationFailed(crate::gate::GateError::WorkerUnavailable),
+            McpClientError::DurableRegistrationUncertain,
+            McpClientError::DeadlineExpiredBeforeDispatch,
         ]
     }
 

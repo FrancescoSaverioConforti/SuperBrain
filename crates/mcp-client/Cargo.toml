@@ -18,6 +18,34 @@ description = "SuperBrain MCP client: connects to external MCP servers under Sup
 rmcp = { version = "3.11.0", features = ["client", "transport-child-process"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "fs", "io-util"] }
 serde_json = "1"
+# M8.5: schema-hash verification, moved into this crate so the
+# invocation boundary itself can re-verify a live schema immediately
+# pre-dispatch (mcp-client-cli's own identity.rs used to be the only
+# place this ran). A plain crates.io dependency -- never a path
+# dependency -- so tests/separation.rs's "zero path dependencies"
+# claim is unaffected.
+sha2 = "0.10"
+# M8.5: `PreDispatchGate` must be usable as `&mut dyn PreDispatchGate`
+# (dynamic dispatch, injected by the composition root) -- native
+# `async fn` in traits is not object-safe without a boxing shim, which
+# is exactly what this crate provides. Pure macro + one Box<dyn Future>
+# per call; no runtime footprint beyond that.
+async-trait = "0.1"
+# M8.5: offline JSON-Schema argument validation. default-features =
+# false removes `resolve-http`/`resolve-file` (default-on upstream),
+# which otherwise pull in `reqwest`/`rustls` and wire a DefaultRetriever
+# that fetches http(s):// and local-file $refs -- with them off, there
+# is no network- or filesystem-capable code in this dependency at all,
+# a compile-time absence, not a runtime flag. `idna` kept on since the
+# crate's own draft-07 support expects it for format validation.
+jsonschema = { version = "0.63.2", default-features = false, features = ["idna"] }
+
+[dev-dependencies]
+# M8.5: compiler-enforced proof that McpConnection::service() cannot be
+# reached from outside this crate (tests/service_not_externally_reachable.rs).
+# Test-only -- never a production dependency, so this does not affect
+# tests/separation.rs's "zero path dependencies" claim at all.
+trybuild = "1"
 
 [target.'cfg(windows)'.dependencies]
 # M6.6: creation-time Job Object containment for spawned external MCP

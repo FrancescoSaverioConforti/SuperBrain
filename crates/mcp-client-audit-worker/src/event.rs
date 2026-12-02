@@ -243,6 +243,30 @@ pub enum InvocationOutcomeKind {
     /// [`McpClientEventKind::ExternalSideEffectUnknown`] for that
     /// separate, explicit concern.
     Cancelled,
+    /// M8.5: a real `tools/call` reply was received, but rejected for
+    /// exceeding `mcp_client::InvocationResultLimits`' own bounds
+    /// (content-block count/size, aggregate size, JSON depth, or
+    /// result-level metadata size) — distinct from [`Self::
+    /// MalformedResponse`] (a genuinely malformed/spoofed envelope):
+    /// the response's SHAPE was fine; its SIZE was not. `tools/call`
+    /// definitely reached the server and it definitely answered.
+    ResultTooLarge,
+    /// M8.5 corrective: the mandatory pre-dispatch gate did not reach a
+    /// CONFIRMED `Ok` before this invocation's deadline — either its
+    /// own durable-registration write raced the deadline to an
+    /// uncertain outcome (`mcp_client::McpClientError::
+    /// DurableRegistrationUncertain`: the write may or may not have
+    /// landed durably, since the caller stopped waiting for its
+    /// acknowledgement, not because the write itself was cancelled), or
+    /// registration WAS confirmed but the overall deadline then expired
+    /// before `tools/call` could be sent (`DeadlineExpiredBeforeDispatch`).
+    /// Both share the one fact this variant exists to record: `tools/call`
+    /// is PROVEN to have never been dispatched — this is never a stand-in
+    /// for [`McpClientEventKind::ExternalSideEffectUnknown`], which means
+    /// the opposite (dispatch may have happened). Closes the
+    /// `InvocationAttempted` record this invocation_id already carries,
+    /// so no attempt is ever left without a terminal outcome.
+    PreDispatchAbandoned,
 }
 
 /// Why an external side effect's outcome is unknown — a closed,
@@ -265,6 +289,15 @@ pub enum UnknownOutcomeReason {
     /// "the local wait stopped" also means "the external side effect's
     /// completion can never be confirmed by this process."
     CancelledMidCall,
+    /// M8.5: a real `tools/call` reply was received and rejected for
+    /// exceeding `mcp_client::InvocationResultLimits`' own bounds (see
+    /// [`InvocationOutcomeKind::ResultTooLarge`]). The request
+    /// definitely reached the external server; a `Write`/`Execute`-
+    /// classified tool may have fully executed its real side effect
+    /// and merely returned a reply too large for this process to
+    /// accept — the rejection is purely local and shape/size-based,
+    /// never evidence the side effect itself did not occur.
+    ResultRejectedMidCall,
 }
 
 #[cfg(test)]
@@ -297,9 +330,12 @@ mod tests {
             McpClientEventKind::InvocationOutcome { invocation_id: "i1".into(), outcome: InvocationOutcomeKind::MalformedResponse },
             McpClientEventKind::InvocationOutcome { invocation_id: "i1".into(), outcome: InvocationOutcomeKind::ConnectionFailed },
             McpClientEventKind::InvocationOutcome { invocation_id: "i1".into(), outcome: InvocationOutcomeKind::Cancelled },
+            McpClientEventKind::InvocationOutcome { invocation_id: "i1".into(), outcome: InvocationOutcomeKind::ResultTooLarge },
+            McpClientEventKind::InvocationOutcome { invocation_id: "i1".into(), outcome: InvocationOutcomeKind::PreDispatchAbandoned },
             McpClientEventKind::ExternalSideEffectUnknown { invocation_id: "i1".into(), server: "s".into(), tool_name: "t".into(), reason: UnknownOutcomeReason::ConnectionLostMidCall },
             McpClientEventKind::ExternalSideEffectUnknown { invocation_id: "i1".into(), server: "s".into(), tool_name: "t".into(), reason: UnknownOutcomeReason::TimeoutMidCall },
             McpClientEventKind::ExternalSideEffectUnknown { invocation_id: "i1".into(), server: "s".into(), tool_name: "t".into(), reason: UnknownOutcomeReason::CancelledMidCall },
+            McpClientEventKind::ExternalSideEffectUnknown { invocation_id: "i1".into(), server: "s".into(), tool_name: "t".into(), reason: UnknownOutcomeReason::ResultRejectedMidCall },
         ]
     }
 
@@ -397,5 +433,23 @@ mod tests {
         let json = serde_json::to_string(&McpClientEventKind::RegistrationAttempted { server: "my-server".into() }).unwrap();
         assert!(!json.contains("command"), "RegistrationAttempted must never carry a transport command field, got {json}");
         assert!(!json.contains("args"), "RegistrationAttempted must never carry a transport args field, got {json}");
+    }
+
+    /// M8.5 corrective: `PreDispatchAbandoned` closes an `InvocationAttempted`
+    /// record for BOTH `DurableRegistrationUncertain` and
+    /// `DeadlineExpiredBeforeDispatch` (`mcp_client::McpClientError`'s own
+    /// two variants for "the gate never reached a CONFIRMED Ok before the
+    /// deadline") -- it must serialize to its own distinct label, never
+    /// collapse onto `Denied` (a CONFIRMED gate failure) or `Cancelled` (a
+    /// mid-protocol-call drop), since all three describe genuinely
+    /// different moments in the invocation lifecycle.
+    #[test]
+    fn pre_dispatch_abandoned_is_a_distinct_label_never_denied_or_cancelled() {
+        let abandoned = serde_json::to_string(&InvocationOutcomeKind::PreDispatchAbandoned).unwrap();
+        let denied = serde_json::to_string(&InvocationOutcomeKind::Denied).unwrap();
+        let cancelled = serde_json::to_string(&InvocationOutcomeKind::Cancelled).unwrap();
+        assert_ne!(abandoned, denied);
+        assert_ne!(abandoned, cancelled);
+        assert_eq!(abandoned, "\"pre_dispatch_abandoned\"");
     }
 }

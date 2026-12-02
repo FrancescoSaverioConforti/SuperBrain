@@ -16,13 +16,29 @@
 //! Composition under test, end to end: [`connect`] → [`discover_tools`]
 //! → (caller builds its own [`ExternalToolMetadata`], never auto-derived
 //! from the discovered tool — see `permission.rs`'s own module doc
-//! comment) → [`invoke_external_tool_logged`] (which itself calls
-//! [`authorize`] first). Nothing in this file bypasses that order or
-//! substitutes a shortcut for any step.
+//! comment) → [`invoke_external_tool_with_gate`] (M8.5: which itself
+//! calls [`authorize`] first, then performs its own fresh live
+//! re-fetch/hash/argument-validation/durable-gate sequence before ever
+//! dispatching `tools/call`). Nothing in this file bypasses that order
+//! or substitutes a shortcut for any step.
 
 use std::time::Duration;
 
-use mcp_client::{ApprovalPolicy, ExternalToolMetadata, McpClientError, McpServerRegistration, ScopeLimits, Sensitivity, ToolClassification, TransportConfig, connect, discover_tools, invoke_external_tool_logged};
+use mcp_client::{ApprovalPolicy, ExternalToolMetadata, GateError, McpClientError, McpServerRegistration, PreDispatchGate, ScopeLimits, Sensitivity, ToolClassification, TransportConfig, connect, discover_tools, invoke_external_tool_with_gate};
+
+#[derive(Default)]
+struct AlwaysOkGate;
+#[async_trait::async_trait]
+impl PreDispatchGate for AlwaysOkGate {
+    async fn register_attempt(&mut self, _server: &str, _tool_name: &str) -> Result<(), GateError> {
+        Ok(())
+    }
+}
+
+fn echo_schema_hash() -> String {
+    let schema: serde_json::Map<String, serde_json::Value> = serde_json::from_str(r#"{"type":"object"}"#).unwrap();
+    mcp_client::hash_discovered_schema(&schema)
+}
 
 fn python_or_skip() -> Option<&'static str> {
     ["python", "python3"].into_iter().find(|candidate| std::process::Command::new(candidate).arg("--version").output().is_ok_and(|o| o.status.success()))
@@ -183,7 +199,7 @@ fn registration(name: &str, script: &str) -> McpServerRegistration {
 }
 
 fn echo_metadata(server: &str) -> ExternalToolMetadata {
-    ExternalToolMetadata { server: server.to_string(), tool_name: "echo".to_string(), classification: ToolClassification::Execute, network_required: false, filesystem_scope: None, sensitivity: Sensitivity::Internal }
+    ExternalToolMetadata { server: server.to_string(), tool_name: "echo".to_string(), classification: ToolClassification::Execute, network_required: false, filesystem_scope: None, sensitivity: Sensitivity::Internal, pinned_input_schema_sha256: echo_schema_hash() }
 }
 
 fn scoped_policy() -> ApprovalPolicy {
@@ -214,7 +230,7 @@ async fn a_real_external_tool_is_registered_discovered_and_invoked_under_allow_s
     let metadata = echo_metadata(server_name);
     let policy = scoped_policy();
 
-    let result = invoke_external_tool_logged(&conn, &metadata, &policy, serde_json::json!({"text": "hello"}), Duration::from_secs(5), &mut mcp_client::NullSink).await;
+    let result = invoke_external_tool_with_gate(&conn, &metadata, &policy, serde_json::json!({"text": "hello"}), Duration::from_secs(5), &mut AlwaysOkGate).await;
 
     let value = result.expect("a genuinely authorized, well-behaved real tool call must succeed");
     assert_eq!(value["structuredContent"]["echoed"]["text"], "hello", "the real external tool's own real echoed reply must come through, got {value:?}");
@@ -239,7 +255,7 @@ async fn denied_tool_is_never_invoked() {
     let conn = connect(&reg).await.expect("connect must succeed");
     let metadata = echo_metadata(server_name);
 
-    let result = invoke_external_tool_logged(&conn, &metadata, &ApprovalPolicy::Deny, serde_json::json!({}), Duration::from_secs(5), &mut mcp_client::NullSink).await;
+    let result = invoke_external_tool_with_gate(&conn, &metadata, &ApprovalPolicy::Deny, serde_json::json!({}), Duration::from_secs(5), &mut AlwaysOkGate).await;
 
     assert_eq!(result, Err(McpClientError::PermissionDenied));
     conn.close().await.unwrap();
@@ -256,7 +272,7 @@ async fn unavailable_server_returns_a_typed_error_not_a_hang() {
     let metadata = echo_metadata(server_name);
     let policy = scoped_policy();
 
-    let result = invoke_external_tool_logged(&conn, &metadata, &policy, serde_json::json!({}), Duration::from_secs(5), &mut mcp_client::NullSink).await;
+    let result = invoke_external_tool_with_gate(&conn, &metadata, &policy, serde_json::json!({}), Duration::from_secs(5), &mut AlwaysOkGate).await;
 
     assert!(result.is_err(), "invoking a tool on a server that has already exited must be a typed error, got {result:?}");
     assert_ne!(result, Err(McpClientError::PermissionDenied), "this must fail for a REAL connection/transport reason, not be confused with an authorization denial");
@@ -275,7 +291,7 @@ async fn timeout_is_enforced() {
     let metadata = echo_metadata(server_name);
     let policy = scoped_policy();
 
-    let result = invoke_external_tool_logged(&conn, &metadata, &policy, serde_json::json!({}), Duration::from_millis(500), &mut mcp_client::NullSink).await;
+    let result = invoke_external_tool_with_gate(&conn, &metadata, &policy, serde_json::json!({}), Duration::from_millis(500), &mut AlwaysOkGate).await;
 
     assert_eq!(result, Err(McpClientError::Timeout));
     conn.close().await.unwrap();
@@ -292,7 +308,7 @@ async fn malformed_response_is_rejected() {
     let metadata = echo_metadata(server_name);
     let policy = scoped_policy();
 
-    let result = invoke_external_tool_logged(&conn, &metadata, &policy, serde_json::json!({}), Duration::from_secs(5), &mut mcp_client::NullSink).await;
+    let result = invoke_external_tool_with_gate(&conn, &metadata, &policy, serde_json::json!({}), Duration::from_secs(5), &mut AlwaysOkGate).await;
 
     assert!(matches!(result, Err(McpClientError::MalformedResponse(_))), "a reply whose own structured_content claims a different tool name must be rejected, got {result:?}");
     conn.close().await.unwrap();
@@ -311,7 +327,7 @@ async fn revoking_permission_mid_session_denies_the_next_call() {
     // First call: genuinely authorized, over the SAME live connection
     // (the "session") -- succeeds for real.
     let allowed = scoped_policy();
-    let first = invoke_external_tool_logged(&conn, &metadata, &allowed, serde_json::json!({"text": "first"}), Duration::from_secs(5), &mut mcp_client::NullSink).await;
+    let first = invoke_external_tool_with_gate(&conn, &metadata, &allowed, serde_json::json!({"text": "first"}), Duration::from_secs(5), &mut AlwaysOkGate).await;
     assert!(first.is_ok(), "the first, genuinely-authorized call must succeed, got {first:?}");
 
     // "Revoking permission mid-session": the connection/session itself
@@ -323,7 +339,7 @@ async fn revoking_permission_mid_session_denies_the_next_call() {
     // between two calls on one connection -- never a special "session
     // revocation" API this crate would need to invent.
     let revoked = ApprovalPolicy::Deny;
-    let second = invoke_external_tool_logged(&conn, &metadata, &revoked, serde_json::json!({"text": "second"}), Duration::from_secs(5), &mut mcp_client::NullSink).await;
+    let second = invoke_external_tool_with_gate(&conn, &metadata, &revoked, serde_json::json!({"text": "second"}), Duration::from_secs(5), &mut AlwaysOkGate).await;
     assert_eq!(second, Err(McpClientError::PermissionDenied), "the next call, under a now-denying policy, must be denied even though the underlying connection/session never changed");
 
     conn.close().await.unwrap();

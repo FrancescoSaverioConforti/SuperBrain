@@ -139,9 +139,18 @@ pub struct McpConnection {
 }
 
 impl McpConnection {
-    /// Read-only accessor for later tasks (discovery/invocation) to reach
-    /// the underlying session. Not used by this task itself.
-    pub fn service(&self) -> &rmcp::service::RunningService<rmcp::RoleClient, ()> {
+    /// M8.5: `pub(crate)`, not `pub`. A workspace-wide grep (this
+    /// session) found exactly three call sites for this accessor, all
+    /// inside THIS crate (`discovery.rs`, `invoke.rs` twice) and zero
+    /// external callers anywhere in the workspace -- narrowing
+    /// visibility here breaks nothing load-bearing. This is the one
+    /// structural fix closing the "any caller holding an
+    /// `&McpConnection` can bypass every M8.5 check via
+    /// `.service().call_tool(...)` directly" bypass: with this change,
+    /// the compiler itself refuses an external crate's attempt to call
+    /// it (see `tests/service_not_externally_reachable.rs`'s
+    /// `trybuild` compile-fail fixture, which proves this).
+    pub(crate) fn service(&self) -> &rmcp::service::RunningService<rmcp::RoleClient, ()> {
         self.service.as_ref().expect("service is only taken by close(), which consumes self")
     }
 

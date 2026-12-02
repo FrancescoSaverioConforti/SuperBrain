@@ -96,6 +96,13 @@ pub struct ExternalToolMetadata {
     pub network_required: bool,
     pub filesystem_scope: Option<String>,
     pub sensitivity: Sensitivity,
+    /// M8.5: the operator-reviewed `input_schema` hash this invocation
+    /// must match on EVERY live, immediately-pre-dispatch re-fetch —
+    /// the caller's own judgment, exactly like every other field on
+    /// this struct, never derived from a `DiscoveredTool` automatically.
+    /// `authorize` itself still never reads this field; only
+    /// `invoke::invoke_external_tool_with_gate` does.
+    pub pinned_input_schema_sha256: String,
 }
 
 /// The boundaries an `AllowScopedExecution` policy permits. Only the two
@@ -187,6 +194,7 @@ mod tests {
             network_required: false,
             filesystem_scope: None,
             sensitivity: Sensitivity::Internal,
+            pinned_input_schema_sha256: "0".repeat(64),
         }
     }
 

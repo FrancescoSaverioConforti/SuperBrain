@@ -917,30 +917,53 @@ fn a_malformed_tools_list_reply_fails_closed_before_authorization_or_invocation(
     assert!(scan.stop_reason.is_none(), "the persisted chain must still verify cleanly after reopening the real Vault, got {:?}", scan.stop_reason);
 }
 
-// --- M6.5 Test C: ordering regression -- schema verification must precede authorization and invocation ---
-
+// --- M8.5 Test C (supersedes M6.5 Test C): ordering now inverted --
+//     authorization runs FIRST, live schema revalidation runs after
+//     authorization but strictly before tools/call. ---
+//
+// **Before/after guarantee, stated explicitly, per M8.5's own
+// requirement to explain an ordering change rather than silently
+// rewrite a test's expectation.**
+//
+// M6.5 proved schema-check-before-authorization: the schema-hash
+// comparison (against the ONE historical discovery call made earlier
+// in the same run) ran before `authorize()`, so a schema mismatch
+// produced NO `AuthorizationDecision` event at all.
+//
+// M8.5 inverts this per the updated security model:
+// `mcp_client::invoke_external_tool_with_gate` runs `authorize()`
+// FIRST -- so an unauthorized caller never even triggers a live
+// re-fetch or incurs any network/CPU cost against the external server
+// at all (see `an_unauthorized_tool_never_triggers_a_live_schema_refetch_at_all`
+// in `mcp-client`'s own `invoke.rs` test module for the direct proof of
+// that specific property) -- and live schema revalidation (a FRESH
+// `tools/list` re-fetch on the same connection, re-hashed against the
+// pinned value) runs strictly AFTER authorization but strictly BEFORE
+// `tools/call`.
+//
+// The decisive, observable proof is therefore no longer the ABSENCE of
+// `AuthorizationDecision` (which now legitimately IS present and
+// `allowed: true`, since `AllowReadOnly` authorizes a Read-classified
+// tool before the live schema check ever runs) -- it is the ABSENCE of
+// `InvocationAttempted` and any other evidence `tools/call` was ever
+// dispatched. `InvocationAttempted` is now gated by
+// `mcp_client::PreDispatchGate::register_attempt`, which this binary's
+// own `AuditWorkerGate` only reaches AFTER authorize/live-refetch/
+// hash/argument-validation have all already succeeded inside the
+// library's own one checked function -- a schema mismatch returns
+// `Err` from that function before the gate is ever called, so
+// `InvocationAttempted` is structurally never recorded for this case.
 #[test]
-fn schema_verification_runs_before_authorization_and_before_any_tools_call_dispatch() {
+fn schema_verification_runs_after_authorization_and_before_any_tools_call_dispatch() {
     if skip_if_no_python() {
         return;
     }
-    // Uses a policy that WOULD authorize read_thing (AllowReadOnly) --
-    // if schema verification ran AFTER authorization, or not at all,
-    // this test's own schema-drifted server would still be denied only
-    // by coincidence of the schema check existing somewhere, not
-    // provably BEFORE authorization. The decisive, observable proof is
-    // the ABSENCE of AuthorizationDecision in the durable log: if
-    // schema verification happens first and denies before authorize()
-    // is ever called, no AuthorizationDecision event can exist at all
-    // for this run -- a regression that moved the schema check to AFTER
-    // authorize() would instead produce a real AuthorizationDecision
-    // event (since AllowReadOnly would authorize a Read-classified
-    // tool), making this assertion the one that would catch it.
     let fx = TestFixture::new_with_server_script("ordering-regression", MOCK_SERVER_SCRIPT_SCHEMA_DRIFT);
     fx.write_config(&trusted_tool_toml("read_thing", "read", "internal", READ_THING_SCHEMA), "kind = \"allow_read_only\"");
 
     let output = fx.run_cli("read_thing", "{}");
     assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "no tools/call response of any kind may ever reach the operator for a denied, unverified schema, got: {}", String::from_utf8_lossy(&output.stdout));
 
     let raw = fx.read_raw_audit_log();
     let lines: Vec<&[u8]> = raw[..raw.len().saturating_sub(1)].split(|&b| b == b'\n').filter(|l| !l.is_empty()).collect();
@@ -951,12 +974,12 @@ fn schema_verification_runs_before_authorization_and_before_any_tools_call_dispa
         .collect();
 
     assert!(
-        !events.iter().any(|e| matches!(e.kind, mcp_client_audit_worker::McpClientEventKind::AuthorizationDecision { .. })),
-        "no AuthorizationDecision may ever be recorded when schema verification denies first -- its presence would prove schema verification happened AFTER (or not before) authorization, got events: {events:?}"
+        events.iter().any(|e| matches!(e.kind, mcp_client_audit_worker::McpClientEventKind::AuthorizationDecision { allowed: true, .. })),
+        "under M8.5's inverted ordering, authorization genuinely runs first and succeeds (AllowReadOnly authorizes a Read-classified tool) BEFORE the live schema check denies -- its presence here is expected and correct, not a regression; got events: {events:?}"
     );
     assert!(
         !events.iter().any(|e| matches!(e.kind, mcp_client_audit_worker::McpClientEventKind::InvocationAttempted { .. })),
-        "no InvocationAttempted may ever be recorded when schema verification denies first, got events: {events:?}"
+        "no InvocationAttempted may ever be recorded when the live schema check denies before dispatch -- this is now the decisive ordering proof, not AuthorizationDecision's absence, got events: {events:?}"
     );
 }
 

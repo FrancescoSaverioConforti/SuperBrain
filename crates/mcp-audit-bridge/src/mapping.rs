@@ -229,6 +229,8 @@ fn invocation_outcome_label(outcome: mcp_client_audit_worker::InvocationOutcomeK
         O::MalformedResponse => "malformed_response",
         O::ConnectionFailed => "connection_failed",
         O::Cancelled => "cancelled",
+        O::ResultTooLarge => "result_too_large",
+        O::PreDispatchAbandoned => "pre_dispatch_abandoned",
     }
 }
 
@@ -238,6 +240,7 @@ fn unknown_outcome_reason_label(reason: mcp_client_audit_worker::UnknownOutcomeR
         R::ConnectionLostMidCall => "connection_lost_mid_call",
         R::TimeoutMidCall => "timeout_mid_call",
         R::CancelledMidCall => "cancelled_mid_call",
+        R::ResultRejectedMidCall => "result_rejected_mid_call",
     }
 }
 
@@ -262,6 +265,7 @@ mod tests {
             McpClientEventKind::AuthorizationDenied { server: "s".into(), tool_name: "t".into(), reason: DenialReason::UnconditionalDeny },
             McpClientEventKind::InvocationAttempted { invocation_id: "i1".into(), server: "s".into(), tool_name: "t".into() },
             McpClientEventKind::InvocationOutcome { invocation_id: "i1".into(), outcome: InvocationOutcomeKind::Success },
+            McpClientEventKind::InvocationOutcome { invocation_id: "i1".into(), outcome: InvocationOutcomeKind::PreDispatchAbandoned },
             McpClientEventKind::ExternalSideEffectUnknown { invocation_id: "i1".into(), server: "s".into(), tool_name: "t".into(), reason: UnknownOutcomeReason::ConnectionLostMidCall },
         ]
     }
@@ -314,6 +318,25 @@ mod tests {
             assert_eq!(tool_name, None);
         } else {
             panic!("expected McpBridgeEvent");
+        }
+    }
+
+    /// M8.5 corrective: `PreDispatchAbandoned` is a real
+    /// `InvocationOutcomeKind` variant (closes an orphaned
+    /// `InvocationAttempted` when the mandatory pre-dispatch gate never
+    /// reached a CONFIRMED `Ok` before the deadline) -- it must translate
+    /// through this bridge to its own distinct outcome label, never
+    /// silently dropped, never collapsed onto another label by the
+    /// `other =>` style wildcard this module's own doc comment forbids.
+    #[test]
+    fn pre_dispatch_abandoned_translates_to_its_own_distinct_outcome_label() {
+        let id = identity();
+        let kind = McpClientEventKind::InvocationOutcome { invocation_id: "i1".into(), outcome: InvocationOutcomeKind::PreDispatchAbandoned };
+        let translated = translate(&kind, &id);
+        if let AuditEventKind::McpBridgeEvent { outcome, .. } = translated {
+            assert_eq!(outcome, Some("pre_dispatch_abandoned".to_string()));
+        } else {
+            panic!("expected McpBridgeEvent, got {translated:?}");
         }
     }
 

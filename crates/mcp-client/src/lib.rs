@@ -49,15 +49,23 @@
 
 mod discovery;
 mod error;
+mod gate;
+mod identity;
 mod invoke;
+mod limits;
 mod permission;
 mod registration;
+mod result_bounds;
+mod schema_guard;
 #[cfg(windows)]
 mod windows_job;
 
 pub use discovery::{DiscoveredTool, ToolCache, discover_tools};
 pub use error::McpClientError;
-pub use invoke::{InvocationLogEntry, InvocationLogSink, InvocationOutcome, NullSink, invoke_external_tool, invoke_external_tool_logged, invoke_external_tool_with_timeout};
+pub use gate::{GateError, NoDurableCapability, PreDispatchGate};
+pub use identity::hash_discovered_schema;
+pub use invoke::{InvocationDiagnostics, InvocationLogEntry, InvocationLogSink, InvocationOutcome, NullSink, invoke_external_tool_with_gate, invoke_external_tool_with_gate_default_timeout, invoke_external_tool_with_gate_logged};
+pub use limits::{InvocationResultLimits, RequestedLimits, ResultLimitDimension};
 pub use permission::{ApprovalPolicy, ExternalToolMetadata, ScopeLimits, Sensitivity, ToolClassification, authorize};
 pub use registration::{McpConnection, McpServerRegistration, TransportConfig, connect, connect_with_timeout, global_client_enabled};
 

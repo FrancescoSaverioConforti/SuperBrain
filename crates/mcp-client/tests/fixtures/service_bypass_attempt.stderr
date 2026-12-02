@@ -1,0 +1,10 @@
+error[E0624]: method `service` is private
+ --> tests/fixtures/service_bypass_attempt.rs:9:22
+  |
+9 |         let _ = conn.service();
+  |                      ^^^^^^^ private method
+  |
+ ::: src/registration.rs
+  |
+  |     pub(crate) fn service(&self) -> &rmcp::service::RunningService<rmcp::RoleClient, ()> {
+  |     ------------------------------------------------------------------------------------ private method defined here

@@ -20,4 +20,9 @@ ignore = [
 # dependency of `ort` (ort-sys) transitively pulls in ureq's webpki-root-certs
 # / webpki-roots, both under this license for Mozilla's bundled root
 # certificate data, not code logic.
-allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0", "CDLA-Permissive-2.0"]
+#
+# MIT-0 added in M8.5: `borrow-or-share` 0.2.4 (transitive dependency of
+# `jsonschema` via `fluent-uri`/`referencing`, introduced by M8.5's combined
+# schema-instance validation bound) is licensed MIT-0 (verified against its
+# published Cargo.toml `license` field and LICENSE file text).
+allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0", "CDLA-Permissive-2.0", "MIT-0"]
