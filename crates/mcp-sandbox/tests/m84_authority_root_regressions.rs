@@ -1,4 +1,4 @@
-//! M8.4r5c §15: permanent adversarial/regression suite for the unified
+﻿//! M8.4r5c Â§15: permanent adversarial/regression suite for the unified
 //! `TrustedReadOnlyAuthorityRoot`/`AuthorityRootRef` model, exercised
 //! end-to-end through `TrustedInvocationSpecBuilder` + `spawn_trusted`
 //! (never the lower-level `spawn_sandboxed`, except where a test
@@ -9,11 +9,14 @@
 mod app_dep;
 #[path = "common/dll_planting_helpers.rs"]
 mod dll_helpers;
+#[path = "common/identity_guard.rs"]
+mod identity_guard;
 
 use mcp_sandbox::{FilesystemAccessMode, FilesystemScope, TrustedInvocationSpecBuilder};
 use std::path::PathBuf;
 
 fn unique_dir(label: &str) -> PathBuf {
+    identity_guard::assert_running_under_isolated_test_account();
     let profile_dir = std::env::var_os("USERPROFILE").map(PathBuf::from).expect("USERPROFILE must be set");
     let dir = profile_dir.join(format!("mcp-sandbox-authrootreg-{label}-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -45,7 +48,7 @@ fn system_root_env() -> Vec<(String, String)> {
     vec![("SystemRoot".to_string(), std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string()))]
 }
 
-// --- §15 items 1-2: application root necessity/sufficiency for a real load-time dependency ---
+// --- Â§15 items 1-2: application root necessity/sufficiency for a real load-time dependency ---
 
 #[test]
 fn item1_application_root_without_grant_prevents_private_load_time_dependency_from_resolving() {
@@ -60,7 +63,7 @@ fn item1_application_root_without_grant_prevents_private_load_time_dependency_fr
     let cwd = unique_dir("cwd1");
     let out_dir = unique_dir("out1");
     let out_file = out_dir.join("result.txt");
-    let identity = format!("M84AppNoGrant{}", uuid::Uuid::new_v4().simple());
+    let identity = identity_guard::register_test_identity("M84AppNoGrant");
 
     let spec = TrustedInvocationSpecBuilder::new(identity.clone(), exe_path.clone(), install_dir.clone(), cwd.clone()).argv(vec![out_file.display().to_string()]).environment(system_root_env()).filesystem_scope(out_dir.clone(), FilesystemAccessMode::ReadWrite).build().unwrap();
 
@@ -94,7 +97,7 @@ fn item2_application_root_with_grant_allows_private_load_time_dependency_to_reso
     let cwd = unique_dir("cwd2");
     let out_dir = unique_dir("out2");
     let out_file = out_dir.join("result.txt");
-    let identity = format!("M84AppGrant{}", uuid::Uuid::new_v4().simple());
+    let identity = identity_guard::register_test_identity("M84AppGrant");
 
     let spec = TrustedInvocationSpecBuilder::new(identity.clone(), exe_path.clone(), install_dir.clone(), cwd.clone()).argv(vec![out_file.display().to_string()]).environment(system_root_env()).filesystem_scope(out_dir.clone(), FilesystemAccessMode::ReadWrite).build().unwrap();
 
@@ -121,7 +124,7 @@ fn item2_application_root_with_grant_allows_private_load_time_dependency_to_reso
     let _ = std::fs::remove_dir_all(&out_dir);
 }
 
-// --- §15 items 3-5: application root write denial ---
+// --- Â§15 items 3-5: application root write denial ---
 
 #[test]
 fn items3to5_application_root_granted_readonly_denies_create_and_overwrite() {
@@ -129,7 +132,7 @@ fn items3to5_application_root_granted_readonly_denies_create_and_overwrite() {
     std::fs::write(install_dir.join("existing.txt"), b"app root content").unwrap();
     let cmd_exe = single_link_cmd_copy(&install_dir);
     let workspace = unique_dir("workspace345");
-    let identity = format!("M84AppWrite{}", uuid::Uuid::new_v4().simple());
+    let identity = identity_guard::register_test_identity("M84AppWrite");
 
     let spec_builder = || TrustedInvocationSpecBuilder::new(identity.clone(), cmd_exe.clone(), install_dir.clone(), install_dir.clone()).environment(system_root_env()).filesystem_scope(workspace.clone(), FilesystemAccessMode::ReadWrite);
 
@@ -162,7 +165,7 @@ fn items3to5_application_root_granted_readonly_denies_create_and_overwrite() {
     let _ = std::fs::remove_dir_all(&workspace);
 }
 
-// --- §15 items 6-10: cwd authority ---
+// --- Â§15 items 6-10: cwd authority ---
 
 #[test]
 fn item6_dedicated_ro_cwd_works() {
@@ -171,7 +174,7 @@ fn item6_dedicated_ro_cwd_works() {
     let cwd = unique_dir("cwd6");
     std::fs::write(cwd.join("existing.txt"), b"cwd content").unwrap();
     let workspace = unique_dir("workspace6");
-    let identity = format!("M84Cwd6{}", uuid::Uuid::new_v4().simple());
+    let identity = identity_guard::register_test_identity("M84Cwd6");
 
     let spec = TrustedInvocationSpecBuilder::new(identity.clone(), cmd_exe, install_dir.clone(), cwd.clone())
         .argv(vec!["/c".to_string(), "type".to_string(), "existing.txt".to_string(), ">".to_string(), workspace.join("out.txt").display().to_string()])
@@ -208,7 +211,7 @@ fn item7_cwd_contained_in_broader_ro_root_works() {
     std::fs::create_dir_all(&cwd).unwrap();
     std::fs::write(cwd.join("existing.txt"), b"nested content").unwrap();
     let workspace = unique_dir("workspace7");
-    let identity = format!("M84Cwd7{}", uuid::Uuid::new_v4().simple());
+    let identity = identity_guard::register_test_identity("M84Cwd7");
 
     let spec = TrustedInvocationSpecBuilder::new(identity.clone(), cmd_exe, install_dir.clone(), cwd.clone())
         .cwd_authority_root(broad_root.clone())
@@ -242,7 +245,7 @@ fn item8_cwd_authority_revoked_before_spawn_fails_closed() {
     let install_dir = unique_dir("install8");
     let cmd_exe = single_link_cmd_copy(&install_dir);
     let cwd = unique_dir("cwd8");
-    let identity = format!("M84Cwd8{}", uuid::Uuid::new_v4().simple());
+    let identity = identity_guard::register_test_identity("M84Cwd8");
 
     let spec = TrustedInvocationSpecBuilder::new(identity.clone(), cmd_exe, install_dir.clone(), cwd.clone()).argv(vec!["/c".to_string(), "exit".to_string(), "0".to_string()]).environment(system_root_env()).build().unwrap();
 
@@ -270,7 +273,7 @@ fn item9_ambient_readable_cwd_without_explicit_binding_is_rejected() {
     let profile_dir = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap();
     let ambient_cwd = profile_dir.join(format!("mcp-sandbox-authrootreg-ambient9-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&ambient_cwd).unwrap();
-    let identity = format!("M84Cwd9{}", uuid::Uuid::new_v4().simple());
+    let identity = identity_guard::register_test_identity("M84Cwd9");
 
     let spec = TrustedInvocationSpecBuilder::new(identity.clone(), cmd_exe, install_dir.clone(), ambient_cwd.clone()).argv(vec!["/c".to_string(), "exit".to_string(), "0".to_string()]).environment(system_root_env()).build().unwrap();
 
@@ -293,7 +296,7 @@ fn item10_cwd_create_and_overwrite_denied() {
     let cwd = unique_dir("cwd10");
     std::fs::write(cwd.join("existing.txt"), b"original").unwrap();
     let workspace = unique_dir("workspace10");
-    let identity = format!("M84Cwd10{}", uuid::Uuid::new_v4().simple());
+    let identity = identity_guard::register_test_identity("M84Cwd10");
 
     let spec_builder = || TrustedInvocationSpecBuilder::new(identity.clone(), cmd_exe.clone(), install_dir.clone(), cwd.clone()).environment(system_root_env()).filesystem_scope(workspace.clone(), FilesystemAccessMode::ReadWrite);
 
@@ -325,7 +328,7 @@ fn item10_cwd_create_and_overwrite_denied() {
     let _ = std::fs::remove_dir_all(&workspace);
 }
 
-// --- §15 item 11: separate RW workspace write succeeds ---
+// --- Â§15 item 11: separate RW workspace write succeeds ---
 
 #[test]
 fn item11_separate_rw_workspace_write_succeeds() {
@@ -333,7 +336,7 @@ fn item11_separate_rw_workspace_write_succeeds() {
     let cmd_exe = single_link_cmd_copy(&install_dir);
     let cwd = unique_dir("cwd11");
     let workspace = unique_dir("workspace11");
-    let identity = format!("M84Workspace11{}", uuid::Uuid::new_v4().simple());
+    let identity = identity_guard::register_test_identity("M84Workspace11");
 
     let target = workspace.join("written.txt");
     let spec = TrustedInvocationSpecBuilder::new(identity.clone(), cmd_exe, install_dir.clone(), cwd.clone())
@@ -362,7 +365,7 @@ fn item11_separate_rw_workspace_write_succeeds() {
     let _ = std::fs::remove_dir_all(&workspace);
 }
 
-// --- §15 items 18-20: runtime roots ---
+// --- Â§15 items 18-20: runtime roots ---
 
 #[test]
 fn item18_multiple_runtime_roots_supported() {
@@ -375,7 +378,7 @@ fn item18_multiple_runtime_roots_supported() {
     // install dir doubles as a runtime root) plus a second,
     // independent runtime root the executable need not be inside.
     let runtime_root_b = unique_dir("runtimeb18");
-    let identity = format!("M84Runtime18{}", uuid::Uuid::new_v4().simple());
+    let identity = identity_guard::register_test_identity("M84Runtime18");
 
     let spec = TrustedInvocationSpecBuilder::new(identity.clone(), cmd_exe, install_dir.clone(), cwd.clone())
         .runtime_root(install_dir.clone(), install_dir.clone())
@@ -409,7 +412,7 @@ fn item19_revoked_runtime_root_fails_closed() {
     let install_dir = unique_dir("install19");
     let cmd_exe = single_link_cmd_copy(&install_dir);
     let cwd = unique_dir("cwd19");
-    let identity = format!("M84Runtime19{}", uuid::Uuid::new_v4().simple());
+    let identity = identity_guard::register_test_identity("M84Runtime19");
 
     // `install_dir` doubles as the declared runtime root -- the
     // executable must live inside it, which it genuinely does here.
@@ -439,7 +442,7 @@ fn item20_readwrite_overlap_with_runtime_root_rejected_at_build() {
     // application root, so this runtime root exists purely to be
     // overlap-tested).
     let runtime_root = unique_dir("runtime20");
-    let identity = format!("M84Runtime20{}", uuid::Uuid::new_v4().simple());
+    let identity = identity_guard::register_test_identity("M84Runtime20");
 
     let result = TrustedInvocationSpecBuilder::new(identity, cmd_exe, install_dir.clone(), cwd.clone()).runtime_root(install_dir.clone(), install_dir.clone()).runtime_root(runtime_root.clone(), runtime_root.clone()).filesystem_scope(runtime_root.clone(), FilesystemAccessMode::ReadWrite).build();
     let err = result.unwrap_err();
@@ -451,7 +454,7 @@ fn item20_readwrite_overlap_with_runtime_root_rejected_at_build() {
     let _ = std::fs::remove_dir_all(&runtime_root);
 }
 
-// --- §15 items 24-26: DLL confinement ---
+// --- Â§15 items 24-26: DLL confinement ---
 
 #[test]
 fn item24_writable_cwd_positive_control_still_demonstrates_the_vulnerability() {
@@ -468,7 +471,7 @@ fn item24_writable_cwd_positive_control_still_demonstrates_the_vulnerability() {
     dll_helpers::compile_marker_dll(&scratch, &dll_path);
     dll_helpers::compile_probe_exe(&scratch, &exe_path);
     let out_file = scratch.join("result.txt");
-    let identity = format!("M84Item24{}", uuid::Uuid::new_v4().simple());
+    let identity = identity_guard::register_test_identity("M84Item24");
 
     mcp_sandbox::grant_filesystem_scope(&identity, &FilesystemScope { path: scratch.clone(), access_mode: FilesystemAccessMode::ReadWrite }).unwrap();
 
@@ -506,7 +509,7 @@ fn item25_trusted_cwd_plus_separate_rw_workspace_prevents_planted_dll_from_loadi
     dll_helpers::compile_marker_dll(&workspace, &dll_path);
     dll_helpers::compile_probe_exe(&install_dir, &exe_path);
     let out_file = workspace.join("result.txt");
-    let identity = format!("M84Item25{}", uuid::Uuid::new_v4().simple());
+    let identity = identity_guard::register_test_identity("M84Item25");
 
     let spec = TrustedInvocationSpecBuilder::new(identity.clone(), exe_path, install_dir.clone(), cwd.clone()).argv(vec![dll_basename, out_file.display().to_string()]).environment(system_root_env()).filesystem_scope(workspace.clone(), FilesystemAccessMode::ReadWrite).build().unwrap();
 
@@ -542,7 +545,7 @@ fn item26_dll_in_rw_descendant_of_cwd_is_rejected_at_build_time() {
     let cwd = unique_dir("cwd26");
     let rw_subdir = cwd.join("plant_here");
     std::fs::create_dir_all(&rw_subdir).unwrap();
-    let identity = format!("M84Item26{}", uuid::Uuid::new_v4().simple());
+    let identity = identity_guard::register_test_identity("M84Item26");
 
     let result = TrustedInvocationSpecBuilder::new(identity, exe_path, install_dir.clone(), cwd.clone()).filesystem_scope(rw_subdir.clone(), FilesystemAccessMode::ReadWrite).build();
     assert!(result.is_err(), "a ReadWrite scope descending into the cwd authority root must be rejected at build() time, got {result:?}");

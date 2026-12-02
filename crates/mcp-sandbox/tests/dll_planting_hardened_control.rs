@@ -28,7 +28,7 @@ fn dll_planted_in_a_separate_rw_workspace_is_not_loaded_via_confinement() {
     helpers::compile_probe_exe(&install_dir, &exe_path);
 
     let out_file = workspace.join("result.txt");
-    let identity = format!("DllConfineCtl{}", uuid::Uuid::new_v4().simple());
+    let identity = helpers::identity_guard::register_test_identity("DllConfineCtl");
 
     let spec = TrustedInvocationSpecBuilder::new(identity.clone(), exe_path.clone(), install_dir.clone(), cwd.clone())
         .argv(vec![dll_basename.clone(), out_file.display().to_string()])

@@ -1,11 +1,15 @@
-//! M8.4r5c §15 items 15-17 (script search-root authority) and 27-29
+﻿//! M8.4r5c Â§15 items 15-17 (script search-root authority) and 27-29
 //! (Python module confinement, re-confirmed under the final unified
-//! authority-root model) — permanent regressions.
+//! authority-root model) â€” permanent regressions.
+
+#[path = "common/identity_guard.rs"]
+mod identity_guard;
 
 use mcp_sandbox::{FilesystemAccessMode, FilesystemScope, TrustedInvocationSpecBuilder};
 use std::path::PathBuf;
 
 fn unique_dir(label: &str) -> PathBuf {
+    identity_guard::assert_running_under_isolated_test_account();
     let profile_dir = std::env::var_os("USERPROFILE").map(PathBuf::from).expect("USERPROFILE must be set");
     let dir = profile_dir.join(format!("mcp-sandbox-scriptpy-{label}-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -43,7 +47,7 @@ fn python_install_dir() -> Option<PathBuf> {
     if candidate.join("python.exe").exists() { Some(candidate) } else { None }
 }
 
-// --- §15 item 15: script without a trusted/bound search root rejected ---
+// --- Â§15 item 15: script without a trusted/bound search root rejected ---
 
 #[test]
 fn item15_script_outside_its_bound_search_root_is_rejected_at_build() {
@@ -54,7 +58,7 @@ fn item15_script_outside_its_bound_search_root_is_rejected_at_build() {
     let script = script_dir.join("server.py");
     std::fs::write(&script, b"print(1)").unwrap();
     let unrelated_root = unique_dir("unrelated15");
-    let identity = format!("M84Script15{}", uuid::Uuid::new_v4().simple());
+    let identity = identity_guard::register_test_identity("M84Script15");
 
     let result = TrustedInvocationSpecBuilder::new(identity, cmd_exe, install_dir.clone(), cwd.clone()).script(script).script_search_root(unrelated_root.clone()).build();
     assert!(result.is_err(), "a script not contained within its explicitly declared search root must be rejected at build() time, got {result:?}");
@@ -65,7 +69,7 @@ fn item15_script_outside_its_bound_search_root_is_rejected_at_build() {
     let _ = std::fs::remove_dir_all(&unrelated_root);
 }
 
-// --- §15 item 16: script authority revoked pre-spawn fails closed ---
+// --- Â§15 item 16: script authority revoked pre-spawn fails closed ---
 
 #[test]
 fn item16_script_search_root_authority_revoked_before_spawn_fails_closed() {
@@ -75,7 +79,7 @@ fn item16_script_search_root_authority_revoked_before_spawn_fails_closed() {
     let script_dir = unique_dir("scriptdir16");
     let script = script_dir.join("server.py");
     std::fs::write(&script, b"print(1)").unwrap();
-    let identity = format!("M84Script16{}", uuid::Uuid::new_v4().simple());
+    let identity = identity_guard::register_test_identity("M84Script16");
 
     let spec = TrustedInvocationSpecBuilder::new(identity.clone(), cmd_exe, install_dir.clone(), cwd.clone()).script(script).argv(vec!["/c".to_string(), "exit".to_string(), "0".to_string()]).environment(system_root_env()).build().unwrap();
 
@@ -95,7 +99,7 @@ fn item16_script_search_root_authority_revoked_before_spawn_fails_closed() {
     let _ = std::fs::remove_dir_all(&script_dir);
 }
 
-// --- §15 item 17: script identity drift fails closed ---
+// --- Â§15 item 17: script identity drift fails closed ---
 
 #[test]
 fn item17_script_content_drift_after_build_fails_closed_on_revalidate() {
@@ -105,7 +109,7 @@ fn item17_script_content_drift_after_build_fails_closed_on_revalidate() {
     let script_dir = unique_dir("scriptdir17");
     let script = script_dir.join("server.py");
     std::fs::write(&script, b"print('original')").unwrap();
-    let identity = format!("M84Script17{}", uuid::Uuid::new_v4().simple());
+    let identity = identity_guard::register_test_identity("M84Script17");
 
     let spec = TrustedInvocationSpecBuilder::new(identity, cmd_exe, install_dir.clone(), cwd.clone()).script(script.clone()).build().unwrap();
 
@@ -118,7 +122,7 @@ fn item17_script_content_drift_after_build_fails_closed_on_revalidate() {
     let _ = std::fs::remove_dir_all(&script_dir);
 }
 
-// --- §15 items 27-29: Python confinement, re-confirmed under the final model ---
+// --- Â§15 items 27-29: Python confinement, re-confirmed under the final model ---
 
 #[test]
 fn item27_malicious_module_in_separate_rw_workspace_not_imported() {
@@ -151,7 +155,7 @@ with open(sys.argv[1], "w") as f:
     .unwrap();
 
     let out_file = workspace.join("result.json");
-    let identity = format!("M84Py27{}", uuid::Uuid::new_v4().simple());
+    let identity = identity_guard::register_test_identity("M84Py27");
     let spec = TrustedInvocationSpecBuilder::new(identity.clone(), python_exe, python_dir.clone(), script_dir.clone())
         .script(script)
         .runtime_root(python_dir.clone(), python_dir.clone())
@@ -219,7 +223,7 @@ with open(sys.argv[1], "w") as f:
     .unwrap();
 
     let out_file = workspace.join("result.json");
-    let identity = format!("M84Py28{}", uuid::Uuid::new_v4().simple());
+    let identity = identity_guard::register_test_identity("M84Py28");
     let spec = TrustedInvocationSpecBuilder::new(identity.clone(), python_exe, python_dir.clone(), script_dir.clone())
         .script(script)
         .runtime_root(python_dir.clone(), python_dir.clone())
@@ -270,7 +274,7 @@ with open(sys.argv[1], "w") as f:
     .unwrap();
 
     let out_file = workspace.join("result.txt");
-    let identity = format!("M84Py29{}", uuid::Uuid::new_v4().simple());
+    let identity = identity_guard::register_test_identity("M84Py29");
     let spec = TrustedInvocationSpecBuilder::new(identity.clone(), python_exe, python_dir.clone(), script_dir.clone())
         .script(script)
         .runtime_root(python_dir.clone(), python_dir.clone())

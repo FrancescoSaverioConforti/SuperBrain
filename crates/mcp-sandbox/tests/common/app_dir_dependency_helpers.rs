@@ -7,6 +7,9 @@
 //! `dll_planting_helpers.rs`'s probe EXE, which calls `LoadLibraryW`
 //! explicitly from application code.
 
+#[path = "identity_guard.rs"]
+mod identity_guard;
+
 use std::path::{Path, PathBuf};
 
 pub fn rustc_path() -> String {
@@ -94,6 +97,7 @@ fn which_on_path(name: &str) -> Result<PathBuf, ()> {
 }
 
 pub fn unique_dir(label: &str) -> PathBuf {
+    identity_guard::assert_running_under_isolated_test_account();
     let profile_dir = std::env::var_os("USERPROFILE").map(PathBuf::from).expect("USERPROFILE must be set");
     let dir = profile_dir.join(format!("mcp-sandbox-appdirdep-{label}-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();

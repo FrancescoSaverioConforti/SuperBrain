@@ -29,7 +29,7 @@ fn dll_planting_positive_control_succeeds_without_hardening() {
     // freshly-created file, never hard-linked).
     let out_file = scratch.join("result.txt");
 
-    let identity = format!("DllPosCtl{}", uuid::Uuid::new_v4().simple());
+    let identity = helpers::identity_guard::register_test_identity("DllPosCtl");
 
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
     let request = SandboxRequest {

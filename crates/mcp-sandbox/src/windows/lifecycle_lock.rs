@@ -15,9 +15,9 @@
 //! in `acl_lifecycle`'s own integration tests for the real-AppContainer
 //! proof.
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Security::Authorization::SE_KERNEL_OBJECT;
-use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject};
 
 use crate::SandboxError;
 
@@ -70,27 +70,61 @@ fn restrict_mutex_to_current_user_only(handle: HANDLE) -> Result<(), SandboxErro
 /// recognizable "busy" message if another process (or another
 /// operation in this same process) already holds it past the timeout —
 /// never blocks indefinitely.
+///
+/// M8.6b: tries [`OpenMutexW`] with only `SYNCHRONIZE` access FIRST —
+/// the minimum right actually needed to wait on and release a mutex
+/// this process does not own the DACL of establishing. This closes a
+/// real defect found during this session's investigation: `CreateMutexW`
+/// always requests the full `MUTEX_ALL_ACCESS` when the named object
+/// already exists, but this module's own restrictive DACL (below) only
+/// ever grants a narrower mask (missing `WRITE_OWNER`) — so a second,
+/// independent, same-trusted-user caller could receive ACCESS_DENIED
+/// from `CreateMutexW` itself while a first handle to the same mutex
+/// was still open, even though that caller never needed anything beyond
+/// `SYNCHRONIZE`. `CreateMutexW` (full access, DACL-establishing) is
+/// now used ONLY as the fallback for the genuinely-first caller, when
+/// the mutex does not exist yet — this is also least-privilege for the
+/// common case: nearly every real call is now a non-owning,
+/// `SYNCHRONIZE`-only open, never touching the DACL at all. The
+/// AppContainer-denial guarantee this lock exists for is unaffected:
+/// the DACL itself is unchanged, still grants nothing to any
+/// AppContainer SID, and `OpenMutexW` honors that exact same DACL --
+/// a disallowed caller is denied regardless of which access mask it
+/// requests, including `SYNCHRONIZE` alone (see
+/// `appcontainer_child_cannot_open_the_lifecycle_mutex` in
+/// `acl_lifecycle`'s own tests, unaffected by this change since it
+/// asserts on the DACL's own contents, not on which Win32 call reads
+/// it).
 pub(crate) fn acquire(identity_hash_full: &str) -> Result<LifecycleLock, SandboxError> {
     let name = mutex_name(identity_hash_full);
     let name_wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: `name_wide` is NUL-terminated and outlives this call; no
-    // initial ownership is requested (`binitialowner: false`) so the
-    // subsequent WaitForSingleObject below is the real acquisition
-    // step, matching the documented CreateMutexW + WaitForSingleObject
-    // acquisition pattern.
-    let handle = unsafe { CreateMutexW(None, false, windows::core::PCWSTR(name_wide.as_ptr())) }.map_err(|e| lock_failed(format!("CreateMutexW failed: {e}")))?;
 
-    // Restrict the DACL immediately after creation/open -- whether this
-    // call created a brand-new mutex or opened an already-existing one
-    // (CreateMutexW does both), the DACL is (re-)applied here each
-    // time, so even a mutex that already existed from a previous
-    // process's creation ends up with this restriction enforced.
-    if let Err(e) = restrict_mutex_to_current_user_only(handle) {
-        unsafe {
-            let _ = CloseHandle(handle);
+    // SAFETY: `name_wide` is NUL-terminated and outlives this call.
+    let open_result = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, windows::core::PCWSTR(name_wide.as_ptr())) };
+    let handle = match open_result {
+        Ok(handle) => handle,
+        Err(e) if e.code() == windows::core::HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0) => {
+            // The mutex genuinely does not exist yet -- this caller is
+            // establishing it for the first time, so it must use
+            // CreateMutexW (which requests full access on the new
+            // object) and apply the restrictive DACL below.
+            // SAFETY: `name_wide` is NUL-terminated and outlives this
+            // call; no initial ownership is requested
+            // (`binitialowner: false`) so the subsequent
+            // WaitForSingleObject below is the real acquisition step,
+            // matching the documented CreateMutexW + WaitForSingleObject
+            // acquisition pattern.
+            let created = unsafe { CreateMutexW(None, false, windows::core::PCWSTR(name_wide.as_ptr())) }.map_err(|e| lock_failed(format!("CreateMutexW failed: {e}")))?;
+            if let Err(e) = restrict_mutex_to_current_user_only(created) {
+                unsafe {
+                    let _ = CloseHandle(created);
+                }
+                return Err(e);
+            }
+            created
         }
-        return Err(e);
-    }
+        Err(e) => return Err(lock_failed(format!("OpenMutexW failed: {e}"))),
+    };
 
     // SAFETY: `handle` is a valid mutex handle for the duration of this
     // call.
@@ -147,5 +181,53 @@ mod tests {
         let acquired_ok: bool = std::thread::spawn(move || acquire(&id_clone).is_ok()).join().unwrap();
         assert!(!acquired_ok, "a second thread acquiring the same registration's lock while held must be refused as busy");
         drop(held);
+    }
+
+    /// M8.6b: `a_second_acquire_attempt_from_another_thread_on_the_same_identity_while_held_is_busy`
+    /// above only asserts `is_err()`, which is also satisfied by a
+    /// completely different, genuinely broken failure mode this
+    /// investigation found: while a FIRST handle to a mutex is still
+    /// open (even once released/signaled, as long as that first
+    /// `LifecycleLock` has not yet been dropped), a SECOND `acquire()`
+    /// call for the SAME name, from the SAME trusted user but a
+    /// DIFFERENT thread, can fail at the raw `CreateMutexW` call itself
+    /// with access denied -- because `CreateMutexW` always requests the
+    /// full `MUTEX_ALL_ACCESS` (0x001F0001) when opening an existing
+    /// object, but this module's own DACL only grants a narrower mask
+    /// (0x00170001, missing `WRITE_OWNER`/0x00080000) -- confirmed by
+    /// reading the `windows` crate's own `MUTEX_ALL_ACCESS` constant
+    /// against `acl_mutate::restrict_kernel_object_to_current_user_only`'s
+    /// mask. Confirmed empirically to depend on handle overlap
+    /// specifically: a second acquire AFTER the first handle is fully
+    /// dropped succeeds fine (no live handle at CreateMutexW time); a
+    /// second acquire while the first handle is still open (whether
+    /// that handle currently owns the mutex or has already released
+    /// ownership via `ReleaseMutex` but not yet `CloseHandle`) is the
+    /// failing case -- exactly the real caller pattern
+    /// `append_registry_event`'s own fix exercises (a worker thread
+    /// calling `acquire` while this test still holds its own open
+    /// handle to the same name). This is a real defect distinct from
+    /// legitimate contention: it fires regardless of whether the first
+    /// holder still OWNS the mutex, is unrelated to the busy-timeout
+    /// path, and would incorrectly surface as "busy" to every caller
+    /// today even once the first holder's own critical section has
+    /// finished.
+    #[test]
+    fn a_second_acquire_while_the_first_handle_is_still_open_but_released_does_not_fail_with_access_denied() {
+        let id = unique_identity_hash();
+        let held = acquire(&id).unwrap();
+        // Release ownership (so the second caller is not blocked by
+        // real contention) but do NOT drop/close the first handle yet
+        // -- this is the overlapping-handle-lifetime shape that
+        // triggers the access-denied defect, distinct from the
+        // sequential create-then-drop-then-reopen shape, which already
+        // works fine.
+        unsafe {
+            let _ = ReleaseMutex(held.handle);
+        }
+        let id_clone = id.clone();
+        let second_result: Result<(), String> = std::thread::spawn(move || acquire(&id_clone).map(|lock| drop(lock)).map_err(|e| format!("{e}"))).join().unwrap();
+        drop(held);
+        assert!(second_result.is_ok(), "a second acquire() for the same trusted user, while a first handle to the same mutex is still open (even though released), must not fail with access denied, got {second_result:?}");
     }
 }

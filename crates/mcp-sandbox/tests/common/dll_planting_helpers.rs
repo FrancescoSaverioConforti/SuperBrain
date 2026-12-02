@@ -9,6 +9,9 @@
 //! specific planted file was loaded," never an ambient system DLL that
 //! happened to already be resolvable.
 
+#[path = "identity_guard.rs"]
+pub mod identity_guard;
+
 use std::path::{Path, PathBuf};
 
 pub fn rustc_path() -> String {
@@ -66,6 +69,7 @@ fn main() {
 }
 
 pub fn unique_scratch_dir(label: &str) -> PathBuf {
+    identity_guard::assert_running_under_isolated_test_account();
     let profile_dir = std::env::var_os("USERPROFILE").map(PathBuf::from).expect("USERPROFILE must be set");
     let dir = profile_dir.join(format!("mcp-sandbox-dllplant-{label}-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();

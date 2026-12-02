@@ -176,6 +176,15 @@ fn resolve_from_events(events: &[IdentityRegistryEvent], identity_hash: &str) ->
     state
 }
 
+/// The fixed lock name this module's own global registry (one shared
+/// journal/head pair for every registration identity, never a
+/// per-identity file) serializes under. `lifecycle_lock::acquire` only
+/// requires an arbitrary string, not a real identity hash, so this
+/// constant gets its own dedicated mutex name distinct from any real
+/// `trusted_paths::identity_hash` output (a 64-character lowercase hex
+/// string could never collide with this literal).
+const GLOBAL_REGISTRY_LOCK_NAME: &str = "global-identity-registry";
+
 /// Appends one new registry event, extending the chain from its
 /// current real tail and re-sealing the head. The registry's own
 /// journal uses `IdentityRegistryEvent` records directly (its own
@@ -186,7 +195,23 @@ fn resolve_from_events(events: &[IdentityRegistryEvent], identity_hash: &str) ->
 /// separate (identity lifecycle vs. filesystem-scope lifecycle), so
 /// this module reimplements the same small append primitive for its
 /// own event type instead of widening `AclJournalEvent` to cover both.
+///
+/// M8.6b: every caller of this function (`activate_new_identity`,
+/// `retire_identity`, `reactivate_identity`) is reached from
+/// `ensure_identity_active`/`acl_lifecycle`'s own call sites already
+/// holding a PER-IDENTITY `lifecycle_lock` keyed on the identity the
+/// call is ABOUT -- which does nothing to serialize two DIFFERENT
+/// identities' calls against this one SHARED registry file. Without a
+/// lock of its own, two concurrent callers for two different identities
+/// can both read the same stale tail, both compute the same
+/// `next_sequence`, and both durably append a record claiming that same
+/// sequence number -- exactly the corruption this session's
+/// investigation found in the real production registry (two records
+/// both claiming `sequence: 80`). Acquiring a FIXED-NAME lock here,
+/// never a per-identity one, serializes every call into this function
+/// regardless of which identity it concerns, closing that window.
 fn append_registry_event(journal_path: &Path, head_path: &Path, event: IdentityRegistryEvent) -> Result<(), SandboxError> {
+    let _lock = crate::windows::lifecycle_lock::acquire(GLOBAL_REGISTRY_LOCK_NAME)?;
     let existing_events = read_and_verify_registry(journal_path, head_path)?;
     let next_sequence = existing_events.len() as u64;
     let previous_hash = if next_sequence == 0 {
@@ -419,5 +444,112 @@ mod tests {
         // the journal, never skips past it").
         assert_eq!(evidence_a, IdentityEvidence::Active { generation: 0 });
         assert_eq!(evidence_b, IdentityEvidence::Active { generation: 0 });
+    }
+
+    /// M8.6b: reproduces the real production corruption found in this
+    /// session's investigation (two real registry records independently
+    /// claiming the same `sequence`, with the head durably attesting a
+    /// tail one past the journal's own verifiable end) by racing two
+    /// concurrent `activate_new_identity` calls for two DIFFERENT
+    /// identities against the SAME shared registry journal/head pair --
+    /// `append_registry_event`'s read-then-append-then-write-head
+    /// sequence has no mutual exclusion of its own, and the per-identity
+    /// `lifecycle_lock` each real caller (`ensure_identity_active`)
+    /// holds does not protect this file, since the two racing calls use
+    /// two DIFFERENT identity hashes and therefore two different locks.
+    /// Both appends must not succeed with both still reporting Ok(()):
+    /// at most one may durably win a given sequence number, and
+    /// resolve_identity_evidence for EITHER identity afterward must
+    /// never become permanently UnresolvedAuthority as a result of a
+    /// race between two otherwise-legitimate activations.
+    #[test]
+    fn concurrent_activation_of_two_different_identities_does_not_corrupt_the_shared_registry() {
+        let (jp, hp) = unique_paths();
+        // Seed one prior record so the race happens at a non-zero
+        // sequence, matching the real production shape (both racing
+        // appends computed next_sequence from the same stale read).
+        activate_new_identity(&jp, &hp, "idhash-seed").unwrap();
+
+        let jp_a = jp.clone();
+        let hp_a = hp.clone();
+        let jp_b = jp.clone();
+        let hp_b = hp.clone();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let barrier_a = barrier.clone();
+        let barrier_b = barrier.clone();
+
+        let t_a = std::thread::spawn(move || {
+            barrier_a.wait();
+            activate_new_identity(&jp_a, &hp_a, "idhash-race-a")
+        });
+        let t_b = std::thread::spawn(move || {
+            barrier_b.wait();
+            activate_new_identity(&jp_b, &hp_b, "idhash-race-b")
+        });
+        let result_a = t_a.join().unwrap();
+        let result_b = t_b.join().unwrap();
+
+        // Whichever ordering actually happened, the registry must stay
+        // internally consistent afterward -- in particular, resolving
+        // the SEEDED identity (untouched by either racing call) must
+        // never regress to UnresolvedAuthority because of a race
+        // between two unrelated activations.
+        let seed_evidence = resolve_identity_evidence(&jp, &hp, "idhash-seed");
+        assert_eq!(seed_evidence, IdentityEvidence::Active { generation: 0 }, "a race between two unrelated identities' activation must never corrupt a third, already-settled identity's own evidence");
+
+        // Every append that reported success must be durably, consistently
+        // resolvable afterward -- an Ok() that the registry cannot
+        // actually stand behind later is the real defect this test
+        // guards against.
+        if result_a.is_ok() {
+            assert_eq!(resolve_identity_evidence(&jp, &hp, "idhash-race-a"), IdentityEvidence::Active { generation: 0 }, "activate_new_identity reported success for idhash-race-a but the registry cannot durably resolve it afterward -- exactly the corruption this test reproduces");
+        }
+        if result_b.is_ok() {
+            assert_eq!(resolve_identity_evidence(&jp, &hp, "idhash-race-b"), IdentityEvidence::Active { generation: 0 }, "activate_new_identity reported success for idhash-race-b but the registry cannot durably resolve it afterward -- exactly the corruption this test reproduces");
+        }
+    }
+
+    /// M8.6b: deterministic (non-timing-dependent) proof of the fix's
+    /// actual mechanism, companion to the probabilistic race test
+    /// above. Mirrors `lifecycle_lock::tests::
+    /// a_second_acquire_attempt_from_another_thread_on_the_same_identity_while_held_is_busy`'s
+    /// own idiom: hold the global registry lock directly, on a
+    /// different identity hash than any real caller would use, and
+    /// confirm a second thread's call into `append_registry_event` (via
+    /// `activate_new_identity`, the real production entry point) is
+    /// genuinely blocked/serialized while the lock is held, not merely
+    /// "usually wins the race." This is deterministic because it never
+    /// depends on OS thread-scheduling order -- the main thread holds
+    /// the lock for the whole window the second thread is given to
+    /// attempt its call.
+    #[test]
+    fn append_registry_event_genuinely_serializes_against_a_concurrent_caller() {
+        let (jp, hp) = unique_paths();
+        let held = crate::windows::lifecycle_lock::acquire(GLOBAL_REGISTRY_LOCK_NAME).unwrap();
+
+        let jp2 = jp.clone();
+        let hp2 = hp.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            activate_new_identity(&jp2, &hp2, "idhash-blocked")
+        });
+        // Give the worker thread every reasonable chance to have reached
+        // `append_registry_event`'s own lock-acquire call while the main
+        // thread still holds it -- if the fix's lock is real, the
+        // worker cannot have completed activate_new_identity yet.
+        started_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+
+        // While still held, nothing has been appended for the blocked
+        // identity -- the file-level evidence a genuinely-serialized
+        // caller has not yet run.
+        let evidence_while_held = resolve_identity_evidence(&jp, &hp, "idhash-blocked");
+        assert_eq!(evidence_while_held, IdentityEvidence::NeverInitialized, "a concurrent caller must not have completed its append while this test holds the global registry lock -- if this fails, the lock in append_registry_event is not actually being acquired");
+
+        drop(held);
+        worker.join().unwrap().unwrap();
+        let evidence_after_release = resolve_identity_evidence(&jp, &hp, "idhash-blocked");
+        assert_eq!(evidence_after_release, IdentityEvidence::Active { generation: 0 }, "the blocked caller must complete successfully once the lock is released");
     }
 }
